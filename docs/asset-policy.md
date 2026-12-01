@@ -42,6 +42,12 @@ the game. They ship by this fork's owner's decision (2026-11-28) so that
 exact path in `xtask/src/policy.rs`. The repository's licence does not
 cover them.
 
+`docs/vida/vida-logo.png` and `docs/vida/vida-logo-on-dark.png`: the VIda
+logo, the fork owner's own artwork (not from the game), trimmed and, in the
+second, set on a dark background for GitHub's light theme. They are shown
+at the top of the READMEs, by this fork's owner's decision (2026-12-01),
+and are listed by exact path in `xtask/src/policy.rs`.
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the

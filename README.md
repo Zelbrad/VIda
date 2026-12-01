@@ -1,3 +1,15 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/vida/vida-logo.png">
+    <img src="docs/vida/vida-logo-on-dark.png" alt="VIda" width="360">
+  </picture>
+</p>
+
+> **VIda** is an everyday play build of ReVIctory-Plus: trees, puddles and car panels
+> fixed. **To play it, start with [README-VIda.md](README-VIda.md)** and the
+> [latest release](../../releases/latest). The rest of this page is ReVIctory's own
+> documentation, which VIda builds on.
+
 # ReVIctory
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that

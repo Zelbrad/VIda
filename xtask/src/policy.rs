@@ -46,6 +46,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll",
         "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR frame generation (owner's decision, 2026-11-28)",
     ),
+    (
+        "docs/vida/vida-logo.png",
+        "the VIda logo, the fork owner's own artwork, not from the game: shown on the README in dark mode (owner's decision, 2026-12-01)",
+    ),
+    (
+        "docs/vida/vida-logo-on-dark.png",
+        "the VIda logo on a dark background, the fork owner's own artwork, not from the game: the README in light mode (owner's decision, 2026-12-01)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

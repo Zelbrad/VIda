@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/vida/vida-logo.png">
+    <img src="docs/vida/vida-logo-on-dark.png" alt="VIda" width="360">
+  </picture>
+</p>
+
 # VIda
 
 An everyday play build of **ReVIctory-Plus**: [ReVIctory](https://github.com/ReTerryDavis/ReVIctory)
