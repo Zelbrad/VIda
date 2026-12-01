@@ -157,11 +157,25 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
-    } else if has(b"CS_TemporalResolve2_Opaque") {
+    } else if has(b"CS_TemporalResolve2_Opaque") || (reflect_glass() && has(b"CS_TemporalResolve1_Alpha")) {
         Some(Role::Reflect)
     } else {
         None
     }
+}
+
+/// Whether the reflections' stand-in also follows the resolve of see-through
+/// surfaces (`CS_TemporalResolve1_Alpha`: glass, the terrarium's front), as
+/// it does the opaque one (`VICTORY_REFLECT_GLASS`, on; `0` or `off`: opaque
+/// only, as ReVIctory has it). Without rays its misses are the sky's light
+/// too: a lit room seen through glass carried a bright, bluish sky. Its
+/// table has the same images one place on (`REFLECTED`'s last two; the
+/// resolve's views, `victory shader-info` of shaders.rpf: UAVs at (1, 136)
+/// and (1, 152), registers 31 and 36 as the opaque one's at 128 and 144)
+/// and reads the same depth (0, 752). (ReVIctory-Plus, 2026-11-29.)
+fn reflect_glass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_REFLECT_GLASS").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
 }
 
 /// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
@@ -177,8 +191,10 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where the reflections' resolve writes them (R9G9B9E5 as 32-bit integers,
 /// the picture's size; the same image twice, the second if the first is not
-/// read) and where it reads the scene's depth (capture-2, list 218).
-pub(crate) const REFLECTED: [(u8, u32); 2] = [(1, 128), (1, 144)];
+/// read) and where it reads the scene's depth (capture-2, list 218). The
+/// last two are the see-through surfaces' resolve's ([`reflect_glass`]),
+/// which declares neither of the first two: each program finds its own.
+pub(crate) const REFLECTED: [(u8, u32); 4] = [(1, 128), (1, 144), (1, 136), (1, 152)];
 pub(crate) const REFLECT_DEPTH: (u8, u32) = (0, 752);
 /// Where the reflections' resolve has the title's sky probe (a cube,
 /// R9G9B9E5; the program for the rays that miss, `CS_RayMiss`, reads it at
@@ -327,10 +343,11 @@ mod live {
     /// button).
     pub(crate) fn reset() {
         use crate::live::{AMBIENT_AIR, AMBIENT_JUMP, AMBIENT_RADIUS, AMBIENT_SETTLE_MS};
-        use crate::live::{REFLECT_LEAST, REFLECT_LEVEL, REFLECT_MOST, REFLECT_SKYLIT};
+        use crate::live::{REFLECT_LEAST, REFLECT_LEVEL, REFLECT_MOST, REFLECT_OUTDOORS, REFLECT_SKYLIT};
         AMBIENT_LEVEL.store(AMBIENT_LEVEL.start());
         AMBIENT_SHADED.store(AMBIENT_SHADED.start());
         REFLECT_SKYLIT.store(REFLECT_SKYLIT.start());
+        REFLECT_OUTDOORS.store(REFLECT_OUTDOORS.start());
         for v in [
             &AMBIENT_STRENGTH,
             &AMBIENT_RADIUS,
@@ -1303,9 +1320,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     list.keep(&pass.skies);
     let words = if role == Role::Reflect {
-        use crate::live::{REFLECT_LEAST, REFLECT_MOST, REFLECT_SKYLIT};
+        use crate::live::{REFLECT_LEAST, REFLECT_MOST, REFLECT_OUTDOORS, REFLECT_SKYLIT};
         let skylit = REFLECT_SKYLIT.get() && views.probe.is_some();
-        reflect_words_gated(reflect, REFLECT_MOST.get().max(0.0), REFLECT_LEAST.get().max(0.0), views.size, 1.0, skylit)
+        // Out of doors left to the title, or (below 0) the bound in every view.
+        let outdoors = if REFLECT_OUTDOORS.get() { 1.0 } else { -1.0 };
+        reflect_words_gated(reflect, REFLECT_MOST.get().max(0.0), REFLECT_LEAST.get().max(0.0), views.size, outdoors, skylit)
     } else {
         let [strength, radius] = shade();
         let floats = [level, constant, strength, radius, 0.1, 0.45];
@@ -1407,6 +1426,10 @@ mod tests {
         assert_eq!(role(b"CS_TemporalResolve"), None);
         assert_eq!(role(b"..CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped.."), Some(Role::Reflect));
         assert_eq!(role(b"CS_TemporalResolve2_Water_1234"), None);
+        // (With VICTORY_REFLECT_GLASS unset: on.)
+        if std::env::var_os("VICTORY_REFLECT_GLASS").is_none() {
+            assert_eq!(role(b"..CS_TemporalResolve1_Alpha_68979fba_Wrapped.."), Some(Role::Reflect));
+        }
     }
 
     /// The views the stand-in takes are among those the title's programs

@@ -29,14 +29,196 @@ use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
 /// The builder's exports the probe wraps, in [`ORIGINAL`]'s order.
-const NAMES: [&str; 3] = [
+const NAMES: [&str; 4] = [
     "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z",
     "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z",
     "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z",
+    "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z",
 ];
 
 /// The DLL's own addresses of [`NAMES`].
-static ORIGINAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static ORIGINAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// Whether a build's compacted-size answer is written at once, as the most
+/// the structure can take (`VICTORY_BVH_SAFE_SIZES=1`; off: as before).
+///
+/// The title asks the builder for a new structure's compacted size (a
+/// program of one thread stores it into a small title buffer), reads the
+/// slot a frame or two later without looking whether it is there, takes
+/// memory of that size and copies the structure into it. Our submissions
+/// land up to two frames late, so it read what the slot held before,
+/// another structure's size, and a copy bigger than that wrote over its
+/// neighbours (`victory_gpu::memory`, `sizes_wait`: 53 of 230 compactions of
+/// run light-11). Rays that then walk the neighbours' garbage hit where
+/// nothing is: shade and shadows where the sun should be, flicker as the
+/// dynamic structures (trees, cars, people) are built again every frame.
+///
+/// With this on, when the title records a build that asks for its
+/// compacted (or current) size, the slot is given, from the CPU and before
+/// the title can read it, the builder's own bound for those inputs
+/// (`ResultDataMaxSizeInBytes` of its prebuild info, which the title asked
+/// for these inputs before it built): never less than the compacted size.
+/// The program's true answer still lands when it lands, so the title reads
+/// the true size or the bound, never another structure's. The cost: a
+/// structure compacted before its answer lands keeps the memory of an
+/// uncompacted one.
+fn safe_sizes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_BVH_SAFE_SIZES").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "structure builder: a build's size answer written at once as its bound (VICTORY_BVH_SAFE_SIZES)");
+        on
+    })
+}
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PostbuildDesc {
+    dest: u64,
+    kind: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(size_of::<PostbuildDesc>() == 16);
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE`s answered
+/// with the bound: the compacted size and the current size.
+const COMPACTED_SIZE: u32 = 0;
+const CURRENT_SIZE: u32 = 3;
+
+/// The bound the builder gave for inputs like these (its prebuild info,
+/// asked by the title), by [`inputs_key`].
+static BOUNDS: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
+
+/// Whether every prebuild ask of the title came without a stream description
+/// (0: none seen yet, 1: all without, 2: one with).
+static STREAMLESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// What the safe sizes did, since the start: bounds written from the
+/// title's own prebuild asks, from ours, and answers left alone (no bound
+/// known, or a slot not writable).
+static SAFE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What the builder's prebuild info depends on: the inputs' kind, flags (but
+/// for `PERFORM_UPDATE`), count, and each geometry's kind, flags, formats and
+/// counts.
+fn inputs_key(i: &Inputs, geometries: &[GeometryDesc]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (i.kind, i.flags & !PERFORM_UPDATE, i.count).hash(&mut h);
+    for g in geometries {
+        (g.kind, g.flags, g.index_format, g.vertex_format, g.index_count, g.vertex_count).hash(&mut h);
+        if g.kind != TRIANGLES {
+            // The AABB count.
+            g.transform.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Whether 8 bytes at `at` are committed memory the CPU may write.
+#[cfg(windows)]
+fn writable(at: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    if at == 0 || !at.is_multiple_of(8) {
+        return false;
+    }
+    // SAFETY: a query of our own address space into a record of ours.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(at as *const _, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0
+        && m.State == MEM_COMMIT
+        && m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY) != 0
+        && at + 8 <= m.BaseAddress as u64 + m.RegionSize as u64
+}
+
+#[cfg(not(windows))]
+fn writable(_at: u64) -> bool {
+    false
+}
+
+type PrebuildFn = extern "system" fn(usize, *const Inputs, usize, *mut [u64; 3]);
+
+/// The title's prebuild ask, answered by the DLL; the answer's bound is kept
+/// for [`safe_sizes`].
+extern "system" fn prebuild(this: usize, inputs: *const Inputs, stream: usize, info: *mut [u64; 3]) {
+    let original = ORIGINAL[3].load(Ordering::Relaxed);
+    // SAFETY: the DLL's export of this signature, bound before the title ran.
+    let f: PrebuildFn = unsafe { std::mem::transmute::<usize, PrebuildFn>(original) };
+    f(this, inputs, stream, info);
+    let was = STREAMLESS.swap(if stream == 0 { STREAMLESS.load(Ordering::Relaxed).max(1) } else { 2 }, Ordering::Relaxed);
+    if was == 0 {
+        tracing::info!(stream = stream != 0, "structure builder: the title's first prebuild ask (with a stream description or not)");
+    }
+    if !safe_sizes() || inputs.is_null() || info.is_null() {
+        return;
+    }
+    // SAFETY: the title's description and the DLL's answer, valid for the
+    // call.
+    let (i, bound) = unsafe { (*inputs, (*info)[0]) };
+    // SAFETY: as above.
+    let key = inputs_key(&i, &unsafe { geometries(&i) });
+    let mut bounds = BOUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    let bounds = bounds.get_or_insert_with(Default::default);
+    if bounds.len() > 1 << 14 {
+        bounds.clear();
+    }
+    bounds.insert(key, bound);
+}
+
+/// [`safe_sizes`] for one build of a batch: the bound written into each slot
+/// that asks for its compacted or current size.
+fn answer_sizes(this: usize, d: &BatchedDesc2, geometries: &[GeometryDesc]) {
+    let i = &d.desc.inputs;
+    if d.postbuild_count == 0 || d.postbuild_count > 8 || d.postbuild == 0 || i.flags & PERFORM_UPDATE != 0 {
+        return;
+    }
+    // SAFETY: the title passes `postbuild_count` descriptions, valid for the
+    // call.
+    let asks = unsafe { std::slice::from_raw_parts(d.postbuild as *const PostbuildDesc, d.postbuild_count as usize) };
+    if !asks.iter().any(|a| matches!(a.kind, COMPACTED_SIZE | CURRENT_SIZE)) {
+        return;
+    }
+    let key = inputs_key(i, geometries);
+    let known = BOUNDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|b| b.get(&key).copied());
+    let (bound, from) = match known {
+        Some(bound) => (bound, 0),
+        // The title asked without a stream description: ask the same.
+        None if STREAMLESS.load(Ordering::Relaxed) == 1 && ORIGINAL[3].load(Ordering::Relaxed) != 0 => {
+            let mut info = [0u64; 3];
+            let original = ORIGINAL[3].load(Ordering::Relaxed);
+            // SAFETY: as in `prebuild`; the inputs are the title's, valid for
+            // this call.
+            let f: PrebuildFn = unsafe { std::mem::transmute::<usize, PrebuildFn>(original) };
+            f(this, i, 0, &mut info);
+            (info[0], 1)
+        }
+        None => (0, 2),
+    };
+    for a in asks.iter().filter(|a| matches!(a.kind, COMPACTED_SIZE | CURRENT_SIZE)) {
+        if bound == 0 || bound > 1 << 32 || !writable(a.dest) {
+            SAFE[if bound == 0 { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        // SAFETY: committed, writable memory of the title's (GPU address =
+        // CPU address), its slot for this answer.
+        unsafe { (a.dest as *mut u64).write_volatile(bound) };
+        let n = SAFE[from].fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n >= 8 {
+            tracing::info!(
+                from_title = SAFE[0].load(Ordering::Relaxed),
+                from_ours = SAFE[1].load(Ordering::Relaxed),
+                no_bound = SAFE[2].load(Ordering::Relaxed),
+                not_writable = SAFE[3].load(Ordering::Relaxed),
+                last_bound = bound,
+                "structure builder: size answers written at once as their bound (VICTORY_BVH_SAFE_SIZES), since the start"
+            );
+        }
+    }
+}
 
 /// Whether the probe is on (`VICTORY_BVH_PROBE`, see the module).
 fn on() -> bool {
@@ -309,6 +491,9 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
             // SAFETY: as above.
             let g = unsafe { geometries(&d.desc.inputs) };
             seen.extend(g.iter().filter(|g| g.kind == TRIANGLES).map(|g| (g.vertex_format, g.index_format)));
+            if safe_sizes() {
+                answer_sizes(this, d, &g);
+            }
             each.push((d.desc, g, d.postbuild_count));
         }
         tally(|c, formats| {
@@ -367,7 +552,8 @@ fn wrap(dll: &str, name: &str, address: usize) -> usize {
     match i {
         0 => build as BuildFn as usize,
         1 => copy as CopyFn as usize,
-        _ => rehydrate as RehydrateFn as usize,
+        2 => rehydrate as RehydrateFn as usize,
+        _ => prebuild as PrebuildFn as usize,
     }
 }
 
@@ -474,5 +660,36 @@ mod tests {
         }
         assert_eq!(wrap("Other.dll", NAMES[0], 0x1234), 0x1234);
         assert_eq!(wrap("XboxBvhBuilder.dll", "?Other@@", 0x1234), 0x1234);
+    }
+
+    /// A build that asks for its compacted size gets the bound the title's
+    /// prebuild ask gave for the same inputs, written into its slot at once;
+    /// a refit, and inputs with no bound known, leave the slot alone.
+    #[test]
+    fn size_answers_are_written_as_the_bound() {
+        let inputs = Inputs { kind: TOP, flags: ALLOW_COMPACTION, count: 40, layout: 0, descs: 0 };
+        let key = inputs_key(&inputs, &[]);
+        BOUNDS.lock().unwrap().get_or_insert_with(Default::default).insert(key, 0x12_3400);
+        let mut slot = Box::new(7u64);
+        let asks = [PostbuildDesc { dest: &mut *slot as *mut u64 as u64, kind: COMPACTED_SIZE, _pad: 0 }];
+        let mut d = BatchedDesc2 {
+            desc: BuildDesc { dest: 0x1000, inputs, source: 0, scratch: 0 },
+            postbuild_count: 1,
+            postbuild: asks.as_ptr() as u64,
+            extra_size: 0,
+            extra: 0,
+        };
+        d.desc.inputs.flags |= PERFORM_UPDATE;
+        answer_sizes(0, &d, &[]);
+        assert_eq!(*slot, 7, "a refit is not answered");
+        d.desc.inputs.flags &= !PERFORM_UPDATE;
+        answer_sizes(0, &d, &[]);
+        assert_eq!(*slot, 0x12_3400);
+        // Other inputs, no bound known, no prebuild of ours (none bound).
+        *slot = 7;
+        d.desc.inputs.count = 41;
+        answer_sizes(0, &d, &[]);
+        assert_eq!(*slot, 7);
+        assert!(!writable(0) && !writable(&*slot as *const u64 as u64 + 1));
     }
 }

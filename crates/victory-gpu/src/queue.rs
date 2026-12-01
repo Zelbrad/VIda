@@ -1087,7 +1087,7 @@ extern "system" fn present(
             Shown { frame, resource },
         );
         called.end();
-        #[cfg(feature = "diagnostics")]
+        #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
         frame_ends();
         return S_OK;
     }
@@ -1131,9 +1131,16 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(all(windows, any(feature = "diagnostics", feature = "flashwatch")))]
     frame_ends();
     S_OK
+}
+
+/// The flash detector's end of a present, in a build with it alone
+/// (`flashwatch`; the `diagnostics` one below does it with the rest).
+#[cfg(all(windows, feature = "flashwatch", not(feature = "diagnostics")))]
+fn frame_ends() {
+    crate::flash::presented();
 }
 
 /// What [`frame_ends`] last found of the switches of `crate::cores` that

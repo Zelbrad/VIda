@@ -159,6 +159,127 @@ enum Work {
     Silence,
     Dry,
     Convolve(Box<Convolver>),
+    /// Convolved on our thread, a block behind ([`Behind`]).
+    Behind(std::sync::Arc<Behind>),
+}
+
+/// Whether convolution streams are convolved a block behind on a thread of
+/// ours (`VICTORY_DSP_BEHIND`, on unless `0`; `0`: on the title's mixer thread
+/// as the console's DSP answers, at once).
+fn behind_on() -> bool {
+    #[cfg(test)]
+    if AT_ONCE_IN_TESTS.with(std::cell::Cell::get) {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_BEHIND").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests of the console's own answer (at once) on this thread.
+    static AT_ONCE_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A convolution stream convolved on a thread of ours, one block behind
+/// (2026-11-30, against choppy sound): the title's mixer runs every stream's
+/// convolution on its own thread at once, ten or so a block of 21.3 ms, 0.3-0.4
+/// ms each with the processors full (0.07 ms alone): 3-4 ms in one go, in a
+/// mixer that works in 5.3 ms steps, which then ran late (the "audio mixer"
+/// lines: up to 50 blocks a 5 s more than 1.5 blocks after the last). Here the
+/// mixer hands its block over and takes back the one before, convolved: a 21
+/// ms later reverb (and speaker of a TV or phone), which nobody hears, and a
+/// mixer that only copies. The command's ramp scales the block handed back.
+/// Should our thread not be done with the block before (it has 21 ms), the
+/// mixer waits up to 3 ms for it, then convolves it itself, so that every
+/// block is convolved in order and nothing is dropped.
+pub struct Behind {
+    parts: usize,
+    inner: Mutex<BehindInner>,
+    done: std::sync::Condvar,
+}
+
+struct BehindInner {
+    conv: Box<Convolver>,
+    /// The block handed over, not convolved yet (planar).
+    pending: Option<Vec<f32>>,
+    /// The last block convolved, not handed back yet (planar, unscaled).
+    ready: Option<Vec<f32>>,
+}
+
+/// Blocks the mixer convolved itself because our thread was late.
+static BEHIND_LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Behind {
+    fn new(conv: Box<Convolver>) -> std::sync::Arc<Behind> {
+        std::sync::Arc::new(Behind {
+            parts: conv.partitions(),
+            inner: Mutex::new(BehindInner { conv, pending: None, ready: None }),
+            done: std::sync::Condvar::new(),
+        })
+    }
+
+    /// The convolving thread: one for every stream, at "time critical" like
+    /// the mixer and our XMA decoder, on any processor.
+    fn worker() -> &'static std::sync::mpsc::Sender<std::sync::Arc<Behind>> {
+        static SENDER: OnceLock<std::sync::mpsc::Sender<std::sync::Arc<Behind>>> = OnceLock::new();
+        SENDER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<std::sync::Arc<Behind>>();
+            let _ = std::thread::Builder::new().name("victory DSP convolution".into()).spawn(move || {
+                #[cfg(windows)]
+                // SAFETY: sets only this thread's priority.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                }
+                while let Ok(stream) = rx.recv() {
+                    let mut inner = stream.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.convolve_pending();
+                    drop(inner);
+                    stream.done.notify_all();
+                }
+            });
+            tx
+        })
+    }
+
+    /// The mixer's block: `input` (planar) handed over, the block before
+    /// (convolved, scaled by `ramp`) into `output`; silence the first time.
+    fn process(self: &std::sync::Arc<Self>, input: &[f32], output: &mut [f32], ramp: Ramp) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.pending.is_some() {
+            inner = self
+                .done
+                .wait_timeout_while(inner, std::time::Duration::from_millis(3), |i| i.pending.is_some())
+                .map_or_else(|e| e.into_inner().0, |(g, _)| g);
+            if inner.pending.is_some() {
+                BEHIND_LATE.fetch_add(1, Ordering::Relaxed);
+                inner.convolve_pending();
+            }
+        }
+        match inner.ready.take() {
+            Some(ready) => {
+                let p = inner.conv.frames().max(1);
+                for (i, (o, v)) in output.iter_mut().zip(&ready).enumerate() {
+                    *o = v * ramp.at(i % p, p);
+                }
+            }
+            None => output.fill(0.0),
+        }
+        inner.pending = Some(input.to_vec());
+        drop(inner);
+        let _ = Behind::worker().send(self.clone());
+    }
+}
+
+impl BehindInner {
+    fn convolve_pending(&mut self) {
+        if let Some(input) = self.pending.take() {
+            let mut out = vec![0.0f32; input.len()];
+            self.conv.process(&input, &mut out, Ramp::ONE);
+            self.ready = Some(out);
+        }
+    }
 }
 
 /// What went through a stream, for the log.
@@ -171,6 +292,8 @@ struct Flow {
     heard: u64,
     peak_in: f32,
     peak_out: f32,
+    /// When its last block was submitted.
+    last: Option<std::time::Instant>,
 }
 
 impl Flow {
@@ -225,14 +348,14 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
     let max_taps = (max_ir_seconds() * RATE) as usize;
     let work = match (mode, layout) {
         (Mode::Silent, _) => Work::Silence,
-        (_, Some(layout)) if !ir.is_empty() => Work::Convolve(Box::new(Convolver::new(
-            ir,
-            ir_channels,
-            layout,
-            p,
-            channels as usize,
-            max_taps,
-        ))),
+        (_, Some(layout)) if !ir.is_empty() => {
+            let conv = Box::new(Convolver::new(ir, ir_channels, layout, p, channels as usize, max_taps));
+            if behind_on() {
+                Work::Behind(Behind::new(conv))
+            } else {
+                Work::Convolve(conv)
+            }
+        }
         // Unrecognised: the sound goes through unconvolved rather than
         // silencing everything on the submix.
         _ => Work::Dry,
@@ -241,6 +364,7 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
         Work::Silence => ("silence", 0),
         Work::Dry => ("dry", 0),
         Work::Convolve(c) => ("convolved", c.partitions()),
+        Work::Behind(b) => ("convolved one block behind on our thread", b.parts),
     };
     let head: Vec<f32> = ir.iter().take(6).copied().collect();
     macro_rules! log {
@@ -450,6 +574,9 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let now = std::time::Instant::now();
+    note_mixer(now);
+    let gap = stream.flow.last.replace(now).map(|t| now - t);
     if !command.output.is_null() {
         let frames = stream.frames as usize;
         let samples = frames * stream.channels as usize;
@@ -473,8 +600,10 @@ pub extern "system" fn XDspSubmitCommand(
         };
         let input = input.map(|i| if interleaved { planar(&i) } else { i });
         let mut block = vec![0.0f32; samples];
+        let work_start = std::time::Instant::now();
         match (&mut stream.work, &input) {
             (Work::Convolve(conv), Some(input)) => conv.process(input, &mut block, ramp),
+            (Work::Behind(behind), Some(input)) => behind.process(input, &mut block, ramp),
             (Work::Dry, Some(input)) => {
                 for (i, (o, v)) in block.iter_mut().zip(input).enumerate() {
                     *o = v * ramp.at(i % frames, frames);
@@ -482,6 +611,7 @@ pub extern "system" fn XDspSubmitCommand(
             }
             _ => {}
         }
+        note_timing(stream.frames, gap, work_start.elapsed());
         if interleaved {
             for (i, v) in block.iter().enumerate() {
                 output[(i % frames) * 2 + i / frames] = *v;
@@ -508,6 +638,104 @@ pub extern "system" fn XDspSubmitCommand(
     S_OK
 }
 
+/// The thread that submits DSP blocks (the title's audio mixer) and when it
+/// last did (microseconds after `MIXER_EPOCH`, plus one: 0 is never), for
+/// the mixer watch (`victory_loader::mixer_watch`, `VICTORY_MIXER_WATCH=1`).
+static MIXER_THREAD: AtomicU32 = AtomicU32::new(0);
+static MIXER_LAST_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIXER_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn note_mixer(now: std::time::Instant) {
+    let epoch = *MIXER_EPOCH.get_or_init(|| now);
+    MIXER_LAST_US.store(now.saturating_duration_since(epoch).as_micros() as u64 + 1, Ordering::Relaxed);
+    #[cfg(windows)]
+    // SAFETY: plain query.
+    MIXER_THREAD.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+}
+
+/// The id of the thread that last submitted a DSP block (the title's audio
+/// mixer) and when; `None` before the first.
+pub fn mixer_last() -> Option<(u32, std::time::Instant)> {
+    let epoch = *MIXER_EPOCH.get()?;
+    let us = MIXER_LAST_US.load(Ordering::Relaxed);
+    (us != 0).then(|| (MIXER_THREAD.load(Ordering::Relaxed), epoch + std::time::Duration::from_micros(us - 1)))
+}
+
+/// The title's mixer's timing, for the log every 5 s: it submits a block
+/// of each stream it runs every block's length (1024 frames, 21.3 ms at 48
+/// kHz), on its own thread, which also runs the convolution here. A stream's
+/// block more than 1.5 blocks after its last (and less than a second: a
+/// stream left alone) is late: the mixer fell behind, which is heard as a
+/// cut. (Added 2026-11-30 against choppy sound.)
+struct Timing {
+    since: Option<std::time::Instant>,
+    blocks: u64,
+    late: u64,
+    longest_gap: std::time::Duration,
+    work: std::time::Duration,
+    longest_work: std::time::Duration,
+}
+
+impl Timing {
+    const NEW: Timing = Timing {
+        since: None,
+        blocks: 0,
+        late: 0,
+        longest_gap: std::time::Duration::ZERO,
+        work: std::time::Duration::ZERO,
+        longest_work: std::time::Duration::ZERO,
+    };
+}
+
+static TIMING: Mutex<Timing> = Mutex::new(Timing::NEW);
+
+fn note_timing(frames: u32, gap: Option<std::time::Duration>, work: std::time::Duration) {
+    use std::time::{Duration, Instant};
+    let block = Duration::from_secs_f64(f64::from(frames) / 48_000.0);
+    let mut t = TIMING.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let since = *t.since.get_or_insert(now);
+    t.blocks += 1;
+    if let Some(gap) = gap.filter(|g| *g < Duration::from_secs(1)) {
+        if gap > block * 3 / 2 {
+            t.late += 1;
+        }
+        t.longest_gap = t.longest_gap.max(gap);
+    }
+    t.work += work;
+    t.longest_work = t.longest_work.max(work);
+    if now - since >= Duration::from_secs(5) {
+        let ms = |d: Duration| (d.as_secs_f64() * 10_000.0).round() / 10.0;
+        // The PC's memory with it: a mixer that stops for seconds waited
+        // on page faults when Windows was short of memory (crate::ram).
+        #[cfg(windows)]
+        {
+            static FAULTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let ((load, avail_mb), (ws_mb, private_mb, faults)) = crate::ram::status();
+            let before = FAULTS.swap(faults, Ordering::Relaxed);
+            tracing::info!(
+                memory_load_percent = load,
+                available_mb = avail_mb,
+                working_set_mb = ws_mb,
+                private_mb,
+                page_faults = faults.wrapping_sub(before),
+                kept_in_ram_mb = crate::ram::locked().0 >> 20,
+                "the PC's memory, last 5 s: in use, available, this process's working set and private bytes, its page faults"
+            );
+        }
+        tracing::info!(
+            blocks = t.blocks,
+            late = t.late,
+            behind_late = BEHIND_LATE.swap(0, Ordering::Relaxed),
+            longest_gap_ms = ms(t.longest_gap),
+            convolution_ms = ms(t.work),
+            longest_convolution_ms = ms(t.longest_work),
+            "audio mixer, last 5 s: DSP blocks the title's mixer submitted, late ones (over 1.5 blocks after the stream's last), the longest gap, convolution time on its thread"
+        );
+        *t = Timing { since: Some(now), ..Timing::NEW };
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "dsp",
@@ -527,7 +755,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn behind_hands_back_the_block_before_convolved() {
+        let p = 64;
+        let ir: Vec<f32> = (0..p * 3).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let make = || Box::new(Convolver::new(&ir, 1, Layout::Samples { planar: true }, p, 1, 1 << 20));
+        let behind = Behind::new(make());
+        let mut reference = make();
+        let blocks: Vec<Vec<f32>> = (0..5).map(|k| (0..p).map(|i| (((i + k * 13) * 7 % 23) as f32 - 11.0) / 11.0).collect()).collect();
+        let mut expected = vec![vec![0.0f32; p]];
+        for b in &blocks {
+            let mut out = vec![0.0f32; p];
+            reference.process(b, &mut out, Ramp::ONE);
+            expected.push(out);
+        }
+        for (k, b) in blocks.iter().enumerate() {
+            let mut out = vec![1.0f32; p];
+            behind.process(b, &mut out, Ramp::ONE);
+            for (o, e) in out.iter().zip(&expected[k]) {
+                assert!((o - e).abs() < 1e-4, "block {k}: {o} != {e}");
+            }
+        }
+    }
+
+    #[test]
     fn convolution_stream_as_the_title_drives_it() {
+        AT_ONCE_IN_TESTS.with(|c| c.set(true));
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -631,6 +883,7 @@ mod tests {
     /// a fade over the block.
     #[test]
     fn interleaved_stereo_with_a_stereo_response_and_a_ramp() {
+        AT_ONCE_IN_TESTS.with(|c| c.set(true));
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(

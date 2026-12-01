@@ -140,6 +140,31 @@ pub(crate) static AMBIENT_AIR: LiveF32 =
 pub(crate) static AMBIENT_SETTLE_MS: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SETTLE ms", || settle_set()[0]);
 pub(crate) static AMBIENT_JUMP: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SETTLE jump", || settle_set()[1]);
 
+/// The sun's far shadow cascade (`VICTORY_FAR_SHADOWS`, 0 to 1; 0): the
+/// game's performance mode turns its third cascade off (shadows end in a line
+/// ahead) and cuts local lights' shadows; 1 applies that modifier not at all,
+/// between in part (`victory_loader::vi_patch`, `VICTORY_SHADOW_CONTROL=1`).
+pub(crate) static FAR_SHADOWS: LiveF32 = LiveF32::new("VICTORY_FAR_SHADOWS", || {
+    env_f32("VICTORY_FAR_SHADOWS").map_or(0.0, |v| v.clamp(0.0, 1.0))
+});
+/// The sun's shadows' reach as a multiple of the game's (`VICTORY_SHADOW_DISTANCE`,
+/// 1 to 2.5; 1): the game's `buildingTOP` modifier applied in part.
+pub(crate) static SHADOW_DISTANCE: LiveF32 = LiveF32::new("VICTORY_SHADOW_DISTANCE", || {
+    env_f32("VICTORY_SHADOW_DISTANCE").map_or(1.0, |v| v.clamp(1.0, 2.5))
+});
+
+/// Where the two shadow numbers are (each an f32 in the low half of its
+/// atomic, read every frame by code in the title), when
+/// `VICTORY_SHADOW_CONTROL=1`: (far cascade, distance).
+pub fn shadow_controls() -> Option<(usize, usize)> {
+    if !std::env::var_os("VICTORY_SHADOW_CONTROL").is_some_and(|v| v == "1") {
+        return None;
+    }
+    FAR_SHADOWS.get();
+    SHADOW_DISTANCE.get();
+    Some((FAR_SHADOWS.bits.as_ptr() as usize, SHADOW_DISTANCE.bits.as_ptr() as usize))
+}
+
 /// The reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_STANDIN`):
 /// the estimate's share (0: the title's reflections), the most a pixel
 /// reflects as a multiple of it (`VICTORY_REFLECT_STANDIN_MOST`, 2) and the
@@ -158,6 +183,13 @@ pub(crate) static REFLECT_LEAST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN
 /// title's light against the screen's alone, as before).
 pub(crate) static REFLECT_SKYLIT: LiveBool = LiveBool::new("VICTORY_REFLECT_SKYLIT", || {
     std::env::var("VICTORY_REFLECT_SKYLIT").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+});
+/// Whether a view out of doors keeps the title's reflections
+/// (`VICTORY_REFLECT_OUTDOORS`, on; `0` or `off`: the bound holds in every
+/// view, as the MTrav0 build's own hold did, `VICTORY_AMBIENT_REFLECT`; only
+/// what a pixel reflects of the sky itself stays the title's).
+pub(crate) static REFLECT_OUTDOORS: LiveBool = LiveBool::new("VICTORY_REFLECT_OUTDOORS", || {
+    std::env::var("VICTORY_REFLECT_OUTDOORS").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
 });
 
 #[cfg(windows)]
@@ -203,6 +235,66 @@ pub(crate) static PIPELINE_WAIT_MS: LiveF32 = LiveF32::new("VICTORY_PIPELINE_WAI
     tracing::info!(millis, "host pipeline wait budget per frame");
     millis as f32
 });
+/// Indirect argument records read in place (renderer port 1) are copied as
+/// the title's memory holds them at our submission, and the card reads the
+/// copy (`crate::draw`, `VICTORY_ARGS_SNAPSHOT`; off: read in place when
+/// the card runs, 3-4 frames later, as before). Added 2026-11-30: objects
+/// (trees, buildings, vehicles) vanish for a frame when those records come
+/// out empty. WRONG, kept off: run L3-5 showed shaders fill those records
+/// between our submission and the run (the GPU's culling), so the copy is
+/// the empty records before it (everything gone; flash watch: 35.6% of
+/// records filled in between, 0.01% rewritten by the CPU).
+pub(crate) static ARGS_SNAPSHOT: LiveBool =
+    LiveBool::new("VICTORY_ARGS_SNAPSHOT", || std::env::var_os("VICTORY_ARGS_SNAPSHOT").is_some_and(|v| v == "1"));
+
+/// The CPU occlusion image's view, null while its texture waits, gets a
+/// far depth instead of 0 (`crate::descriptor::host`, `VICTORY_OCCLUSION_FAR`;
+/// on, `0`: null as before). Added 2026-12-01 for objects that vanish for a
+/// frame: the GPU's occlusion culling (`CS_BatchCull*`, fed by a depth
+/// pyramid that starts from that image) dropped them.
+pub(crate) static OCCLUSION_FAR: LiveBool =
+    LiveBool::new("VICTORY_OCCLUSION_FAR", || std::env::var_os("VICTORY_OCCLUSION_FAR").is_none_or(|v| v != "0"));
+/// A texture slot the game points at another texture (another level of
+/// detail, another format) keeps showing its old one, up to a second, until
+/// the new one is uploaded, instead of the gray stand-in: also when the two
+/// are of different colour formats (`crate::descriptor::host` keep_other;
+/// `VICTORY_KEEP_OTHER_ANY_FORMAT`, level 4; needs `VICTORY_KEEP_OTHER=1`).
+pub(crate) static KEEP_OTHER_ANY_FORMAT: LiveBool = LiveBool::new("VICTORY_KEEP_OTHER_ANY_FORMAT", || {
+    std::env::var_os("VICTORY_KEEP_OTHER_ANY_FORMAT").is_some_and(|v| v == "1")
+});
+
+/// A texture slot the game writes again every frame keeps the first due
+/// frame of its wait in the queue, so its texture is uploaded
+/// (`crate::descriptor::host` TextureQueue::written; `VICTORY_TABLED_FIRST_DUE`,
+/// on unless 0; level 4: cars black or with panels gone).
+pub(crate) static TABLED_FIRST_DUE: LiveBool =
+    LiveBool::new("VICTORY_TABLED_FIRST_DUE", || std::env::var_os("VICTORY_TABLED_FIRST_DUE").is_none_or(|v| v != "0"));
+/// A placed texture view the game wrote with address 0 (its texture has no
+/// memory yet) shows the gray stand-in, not nothing (`crate::descriptor::host`
+/// waits_gray; `VICTORY_ADDRESS0_STANDIN`, on unless 0; level 4: cars black
+/// with panels gone).
+pub(crate) static ADDRESS0_STANDIN: LiveBool =
+    LiveBool::new("VICTORY_ADDRESS0_STANDIN", || std::env::var_os("VICTORY_ADDRESS0_STANDIN").is_none_or(|v| v != "0"));
+/// Indirect batches kept open past commands that declared no buffer write
+/// (`crate::draw` trust; `VICTORY_BATCH_TRUST=1`; from eikkapine/victory-amd).
+pub(crate) static BATCH_TRUST: LiveBool =
+    LiveBool::new("VICTORY_BATCH_TRUST", || std::env::var_os("VICTORY_BATCH_TRUST").is_some_and(|v| v == "1"));
+/// Tables with unordered access views are copied when the draw or dispatch
+/// is recorded, not read from the title's slots when the card runs it
+/// (`crate::draw` State::tables; `VICTORY_SNAPSHOT_UAV_TABLES=1`; level 4:
+/// trees vanishing for a frame).
+pub(crate) static SNAPSHOT_UAV_TABLES: LiveBool =
+    LiveBool::new("VICTORY_SNAPSHOT_UAV_TABLES", || std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_some_and(|v| v == "1"));
+/// The passes `VICTORY_LEAVE_OUT` names run all the same (`crate::pipeline`
+/// left_out; `VICTORY_RUN_LEFT_OUT=1`). Level 2 left out the decal heap's
+/// defragmentation (02384a60fda6f2d0) for card time; level 4: puddles on
+/// the road popping in and out while driving.
+pub(crate) static RUN_LEFT_OUT: LiveBool =
+    LiveBool::new("VICTORY_RUN_LEFT_OUT", || std::env::var_os("VICTORY_RUN_LEFT_OUT").is_some_and(|v| v == "1"));
+/// Indirect batches kept open past known written ranges (`crate::draw`
+/// exact; `VICTORY_BATCH_EXACT=1`).
+pub(crate) static BATCH_EXACT: LiveBool =
+    LiveBool::new("VICTORY_BATCH_EXACT", || std::env::var_os("VICTORY_BATCH_EXACT").is_some_and(|v| v == "1"));
 /// Texture refreshes (`crate::texture`): not waiting for the runtime's
 /// remapping, and hot textures.
 pub(crate) static TEXTURE_NO_WAIT: LiveBool =
@@ -308,7 +400,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 20] = [
+    static ENTRIES: [Entry; 30] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -387,6 +479,23 @@ pub(crate) fn entries() -> &'static [Entry] {
             apply: None,
         },
         Entry {
+            group: "Lighting",
+            label: "Reflections: game's own outdoors",
+            description: "On: a view out of doors keeps the game's own reflections (brighter). Off: the reflection limit holds outdoors too, as in the MTrav0 build; what reflects the sky itself stays the game's.",
+            kind: Kind::Bool(&REFLECT_OUTDOORS),
+            apply: None,
+        },
+        // The far cascade (`FAR_SHADOWS`) is not in the menu: the run of
+        // 2026-11-30 showed the performance mode's modifier never applied
+        // (0 frames), so it changed nothing.
+        Entry {
+            group: "Shadows",
+            label: "Sun shadow distance",
+            description: "How far the sun's shadows reach, as a multiple of the game's (1 to 2.5). 1.5 = half as far again. Longer spreads the same shadow maps further: shadows near you get a little softer, and more is drawn into them (some GPU time). Needs VICTORY_SHADOW_CONTROL=1.",
+            kind: number(&SHADOW_DISTANCE, 1.0, 2.5, 2, "×"),
+            apply: None,
+        },
+        Entry {
             group: "Frame pacing",
             label: "Frame rate cap",
             description: "Our frame clock and the game's own limiter go at the interval below, at once, and it is kept for later runs. Without VICTORY_FRAME_INTERVAL_MS at launch the game's own limiter stays at its rate, so only slowing down works.",
@@ -402,9 +511,65 @@ pub(crate) fn entries() -> &'static [Entry] {
         },
         Entry {
             group: "Pipelines",
+            label: "Occlusion image fallback",
+            description: "Fix for objects that vanish for a blink (trees, buildings, cars): when the game's small CPU occlusion image is not uploaded yet for a frame, the culling reads 'far away' instead of 'wall in front of the camera', so nothing is culled by it that frame. On: the fix. Off: as before.",
+            kind: Kind::Bool(&OCCLUSION_FAR),
+            apply: None,
+        },
+        Entry {
+            group: "Pipelines",
+            label: "Keep old texture while new loads",
+            description: "Fix for textures that flicker gray and back: when the game swaps a surface's texture for another (sharper version, other format), the old one stays on screen up to a second until the new one is uploaded, instead of the gray placeholder. On: the fix. Off: as before.",
+            kind: Kind::Bool(&KEEP_OTHER_ANY_FORMAT),
+            apply: None,
+        },
+        Entry {
+            group: "Pipelines",
             label: "Pipeline wait",
             description: "How long a title frame may wait for host pipelines being made (all threads together); past it the draw is skipped this frame.",
             kind: number(&PIPELINE_WAIT_MS, 0.0, 10000.0, 0, "ms"),
+            apply: None,
+        },
+        Entry {
+            group: "Pipelines",
+            label: "Fewer GPU waits (trust)",
+            description: "Indirect draws are checked in batches, each with two full GPU waits; on: a pass that writes no buffer (only textures) no longer ends the batch (from eikkapine's victory-amd). If water foam, particles or trees act strangely with it on and stop when off, it is this. Off: as before.",
+            kind: Kind::Bool(&BATCH_TRUST),
+            apply: None,
+        },
+        Entry {
+            group: "Pipelines",
+            label: "Fewer GPU waits (exact)",
+            description: "On: a pass whose buffer writes are known keeps the batch open; a draw reading its arguments from a written range starts a new batch. Off: as before.",
+            kind: Kind::Bool(&BATCH_EXACT),
+            apply: None,
+        },
+        Entry {
+            group: "Pipelines",
+            label: "Trees: copy culling tables",
+            description: "Fix try for trees (and terrain pieces, shadows) vanishing for a frame: the tables the game's culling passes write through are copied when the pass is recorded, so the game rewriting its slots for the next frame no longer sends the culling results nowhere. On: the fix. Off: as before (read from the game's slots when the card runs it). Costs a little CPU.",
+            kind: Kind::Bool(&SNAPSHOT_UAV_TABLES),
+            apply: None,
+        },
+        Entry {
+            group: "Pipelines",
+            label: "Puddles: run decal cleanup",
+            description: "Fix try for road puddles (decals) popping in and out while driving: the game's decal heap defragmentation runs again (left out since level 2 to save GPU time, a few ms a frame). On: it runs. Off: left out, as before. After turning it on, give it a few seconds of driving.",
+            kind: Kind::Bool(&RUN_LEFT_OUT),
+            apply: None,
+        },
+        Entry {
+            group: "Textures",
+            label: "Black cars fix",
+            description: "Fix for cars (and other objects) whose bodywork turns black or whose panels vanish: a texture the game has not given memory yet shows the gray placeholder instead of nothing (black, see-through). On: the fix. Off: as before. Applies to textures loaded after the change: move away and come back.",
+            kind: Kind::Bool(&ADDRESS0_STANDIN),
+            apply: None,
+        },
+        Entry {
+            group: "Textures",
+            label: "Stuck car textures fix",
+            description: "Fix for cars that turn black or lose body panels for minutes: a texture slot the game rewrites every frame no longer pushes its upload back each time, so the texture gets uploaded. On: the fix. Off: as before.",
+            kind: Kind::Bool(&TABLED_FIRST_DUE),
             apply: None,
         },
         Entry {

@@ -358,6 +358,116 @@ fn batches() -> u8 {
     })
 }
 
+/// `VICTORY_BATCH_TRUST=1`: a command whose shaders can store but declared
+/// no buffer write (no unordered view of a buffer, no root UAV, no store by
+/// address) ends no indirect batch ([`batches`]). From eikkapine/victory-amd
+/// (RAZDA4A-XEN wave 13): ~890 batches a frame were ended by compute passes
+/// binding only texture views (their `stores` set by typed-buffer or
+/// undecoded code); a write that is not declared is not copied back either.
+/// Runs there: 24.9 -> 25.8 fps, p10 20.8 -> 24.0. Off unless set.
+fn trust() -> bool {
+    crate::live::BATCH_TRUST.get()
+}
+
+/// `VICTORY_BATCH_EXACT=1`: a command whose shaders declared what buffers they
+/// write does not end the indirect batch; the batch remembers those ranges,
+/// and a later execution whose arguments lie in one opens a new batch. Ended
+/// as before when the writes are not known (more than [`EXACT_MOST`], or a
+/// store by address). From eikkapine/victory-amd: 1,657 batches a frame
+/// there, each our clamp between two full waits (~37 ms of the frame's card
+/// time in indirect work). Off unless set.
+fn exact() -> bool {
+    crate::live::BATCH_EXACT.get()
+}
+
+/// Written ranges a batch remembers before it is ended anyway.
+const EXACT_MOST: usize = 64;
+
+/// The widest table (in slots) copied when recorded for its unordered
+/// access views (`VICTORY_SNAPSHOT_UAV_TABLES`).
+const UAV_SNAPSHOT_MOST: u32 = 256;
+
+/// Tables copied when recorded for their unordered access views, since the
+/// start.
+static UAV_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+
+/// Since the last line: indirect batches opened, and batches a command left
+/// open by [`trust`] and by [`exact`]; the frame and time of that line.
+static BATCH_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Counts `what` (0 opened, 1 kept by trust, 2 kept by exact) and, every
+/// 10 s, says what the batches did while [`trust`] or [`exact`] is on.
+fn batch_count(what: usize) {
+    BATCH_COUNTS[what].fetch_add(1, Ordering::Relaxed);
+    if !(trust() || exact()) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let last = BATCH_COUNTS[4].load(Ordering::Relaxed);
+    if now < last + 10_000 || BATCH_COUNTS[4].compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let frames = frame.saturating_sub(BATCH_COUNTS[3].swap(frame, Ordering::Relaxed)).max(1);
+    let [opened, trusted, exacted] = [0, 1, 2].map(|i| BATCH_COUNTS[i].swap(0, Ordering::Relaxed));
+    if last == 0 {
+        return;
+    }
+    tracing::info!(
+        "indirect batches, last 10 s: {:.0} opened a frame; kept open {:.0} times a frame by commands that declared no buffer \
+         write (VICTORY_BATCH_TRUST={}), {:.0} by written ranges known (VICTORY_BATCH_EXACT={})",
+        opened as f64 / frames as f64,
+        trusted as f64 / frames as f64,
+        u8::from(trust()),
+        exacted as f64 / frames as f64,
+        u8::from(exact()),
+    );
+}
+
+thread_local! {
+    /// Title ranges the command being prepared declared its shaders write
+    /// (`Shadow::gpu_writes`); `None`: not known (more than [`EXACT_MOST`],
+    /// or a store by address), which ends a batch as before.
+    static PENDING_WRITES: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(Some(Vec::new())) };
+}
+
+/// The command being prepared declared that its shaders write `len` bytes at
+/// title address `at`.
+fn note_write(at: u64, len: u64) {
+    PENDING_WRITES.with_borrow_mut(|w| {
+        if let Some(v) = w {
+            if v.len() < EXACT_MOST {
+                v.push((at, len));
+            } else {
+                *w = None;
+            }
+        }
+    });
+}
+
+/// The command being prepared may write what it did not declare (a store by
+/// title address): what it writes is not known.
+fn unknown_writes() {
+    PENDING_WRITES.with_borrow_mut(|w| *w = None);
+}
+
+/// An entry this list brought up to date before was skipped
+/// (`State::entry_done`, `State::entry_readable`'s memo): if the shader may
+/// write a buffer through it, its range was declared by an earlier command
+/// and not by this one, so what this one writes is not known ([`trust`]).
+/// (Not in eikkapine's tree, which has no such memo.)
+fn writes_unnoted(kind: ResourceType, texture: bool) {
+    if kind == ResourceType::Uav && !texture && (STORES.get() || !write_skip()) {
+        unknown_writes();
+    }
+}
+
+/// What the command recorded last declared it writes (`None`: not known),
+/// and a fresh start for the next.
+fn take_writes() -> Option<Vec<(u64, u64)>> {
+    PENDING_WRITES.with_borrow_mut(|w| w.replace(Vec::new()))
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -365,6 +475,9 @@ struct Batch {
     /// Dispatches since, which may have written arguments
     /// (`VICTORY_INDIRECT_BATCH=2`).
     wrote: bool,
+    /// Title ranges written since the batch's clamp ([`exact`]): an execution
+    /// whose arguments lie in one opens a new batch.
+    written: Vec<(u64, u64)>,
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -940,6 +1053,13 @@ mod heap_range_tests {
 pub(crate) static HEAP_TEXTURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// Indirect executions whose in-place argument records were copied at our
+/// submission (`crate::live::ARGS_SNAPSHOT`), since the start.
+pub(crate) static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+/// The most argument bytes one execution's snapshot copies (larger ones
+/// are read in place as before).
+const SNAPSHOT_MOST: u64 = 1 << 20;
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
@@ -1458,7 +1578,8 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<(u64, u64)> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    // (A window over the 4 MiB line near it: `crate::shadow::find_root`.)
+    let shadow = crate::shadow::find_root(address)?;
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -2578,11 +2699,23 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            // What a shader stores through buffer views it picks from the
+            // view heap by an index it computes (`SLOT_STRIDES`; `crate::picked`:
+            // 37 compute programs of the title, particle-like passes), or
+            // while the builder is quarantined, is declared range by range
+            // nowhere: a batch ends as before ([`trust`], [`exact`]). (Level 4:
+            // hot-tub foam blinking with the trust on.)
+            if t.stores && (!writes || t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES)) {
+                unknown_writes();
+            }
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                    // (What a store by address writes is not declared range
+                    // by range: a batch ends as before, [`exact`].)
+                    unknown_writes();
                     crate::memory::Use::Builds { back: writes }
                 } else {
                     crate::memory::Use::Reads
@@ -2769,6 +2902,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
                 s.gpu_writes(list, a, len);
+                note_write(a, len);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -2858,7 +2992,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
@@ -4082,12 +4216,14 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::marker::DROPS.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::marker::DROPS.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4101,6 +4237,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::marker::DROPS.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4114,6 +4251,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::marker::DROPS.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4637,7 +4775,7 @@ impl State {
                         self.drew(list, Some(p));
                         self.mesh_scissor(list, false);
                         DRAWN.fetch_add(1, Ordering::Relaxed);
-                        #[cfg(feature = "diagnostics")]
+                        #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
                         self.flash_direct(p, x, 0);
                         true
                     }
@@ -4648,6 +4786,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::marker::DROPS.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5096,6 +5235,7 @@ impl State {
         if depth {
             TESTED_DEPTH.set((tested.0, true));
         }
+        writes_unnoted(kind, texture);
         memo_count(Memo::Entry, true);
         Some(texture)
     }
@@ -5105,12 +5245,13 @@ impl State {
         let key = (handle, words, kind, STORES.get(), tested.0);
         let now = MemoStamp::now(list);
         if memo_on()
-            && let Some(&(stamp, depth, _)) = self.entries_ready.get(&key)
+            && let Some(&(stamp, depth, texture)) = self.entries_ready.get(&key)
             && stamp == now
         {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
             }
+            writes_unnoted(kind, texture);
             memo_count(Memo::Entry, true);
             return;
         }
@@ -5214,7 +5355,28 @@ impl State {
         let tables_on = crate::port_cbv::tables_on();
         for group in &plan.groups {
             let slot = group.slot;
-            let in_place = if group.has_cbv && tables_on {
+            // A table with unordered access views, copied now rather than
+            // read from the title's slots when the card runs the list
+            // (`VICTORY_SNAPSHOT_UAV_TABLES`, live): lists run frames after
+            // they are recorded, and the title writes its slots anew for its
+            // next frame meanwhile; a culling pass then wrote its results
+            // into the next frame's buffer, or into a null view, and what it
+            // culled for was drawn from an empty list (trees, terrain pieces
+            // and shadows gone for a frame, level 4). Not for tables picked
+            // by index (they can be wide).
+            let uav_snapshot = group.has_uav
+                && group.indexed.is_empty()
+                && group.max_dword / 8 < UAV_SNAPSHOT_MOST
+                && crate::live::SNAPSHOT_UAV_TABLES.get();
+            if uav_snapshot {
+                let n = UAV_SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n == 1 << 20 {
+                    tracing::info!(times = n, "tables with unordered access views copied when recorded (VICTORY_SNAPSHOT_UAV_TABLES)");
+                }
+            }
+            let in_place = if uav_snapshot {
+                None
+            } else if group.has_cbv && tables_on {
                 Some(self.constants_in_place(group, compute))
             } else if group.has_cbv && cbv_direct() && !crate::port_cbv::on() {
                 Some(self.constants_direct(group, compute))
@@ -5231,7 +5393,7 @@ impl State {
                     }),
                     _ => false,
                 };
-            let needs_snapshot = (group.has_cbv && !kept) || past_host;
+            let needs_snapshot = (group.has_cbv && !kept) || past_host || uav_snapshot;
             match in_place {
                 Some(Ok(())) if !past_host => {
                     crate::port_cbv::table_direct();
@@ -5496,6 +5658,10 @@ impl State {
                         });
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
+                        } else {
+                            // (Not named by the shader: what a storing one
+                            // writes there is not declared, [`trust`].)
+                            writes_unnoted(ResourceType::Uav, crate::descriptor::host::is_texture_view(&view));
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -5660,7 +5826,7 @@ impl State {
                     };
                     self.drew(list, Some(p));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
-                    #[cfg(feature = "diagnostics")]
+                    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
                     self.flash_direct(p, count, instances);
                     true
                 } else {
@@ -5671,6 +5837,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::marker::DROPS.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5785,7 +5952,7 @@ impl State {
                 };
                 self.drew(list, Some(p));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
+                #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
                 self.flash_direct(p, indices, instances);
                 true
             }
@@ -5793,6 +5960,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::marker::DROPS.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5802,7 +5970,7 @@ impl State {
 impl State {
     /// A direct draw or mesh dispatch (`instances` 0) was recorded, for the
     /// flash detector (`crate::flash`).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
     fn flash_direct(&self, p: &HostPipeline, vertices: u32, instances: u32) {
         if crate::flash::on() {
             crate::flash::direct(p, vertices, instances);
@@ -5812,8 +5980,20 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        let writes = take_writes();
+        // A command that declared no buffer write ends no batch ([`trust`]).
+        if trust() && writes.as_ref().is_some_and(Vec::is_empty) {
+            if self.batch.is_some() {
+                batch_count(1);
+            }
+            return;
+        }
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
+            Some(batch) if exact() && writes.as_ref().is_some_and(|w| !w.is_empty() && batch.written.len() + w.len() <= EXACT_MOST) => {
+                batch.written.extend(writes.unwrap_or_default());
+                batch_count(2);
+            }
             batch => *batch = None,
         }
     }
@@ -5821,8 +6001,23 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
+        let writes = take_writes();
         if p.is_none_or(|p| p.any_stores) {
-            self.batch = None;
+            match &mut self.batch {
+                // Declared no buffer write ([`trust`]), or only ranges the
+                // batch can remember ([`exact`]); not without a pipeline.
+                Some(_) if p.is_some() && trust() && writes.as_ref().is_some_and(Vec::is_empty) => batch_count(1),
+                None if p.is_some() && trust() && writes.as_ref().is_some_and(Vec::is_empty) => {}
+                Some(batch)
+                    if p.is_some()
+                        && exact()
+                        && writes.as_ref().is_some_and(|w| !w.is_empty() && batch.written.len() + w.len() <= EXACT_MOST) =>
+                {
+                    batch.written.extend(writes.unwrap_or_default());
+                    batch_count(2);
+                }
+                batch => *batch = None,
+            }
         }
         if let Some(p) = p
             && p.has_probe
@@ -5875,6 +6070,10 @@ impl State {
             self.synced();
         }
         let (id, offset) = (args.id(), args.offset(arguments));
+        // Arguments written since the batch's clamp ([`exact`]): a new one.
+        if self.batch.as_ref().is_some_and(|b| b.written.iter().any(|&(at, len)| at < arguments + 64 && arguments < at + len)) {
+            self.batch = None;
+        }
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
@@ -5885,7 +6084,8 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, written: Vec::new() });
+        batch_count(0);
         Some((scratch, at))
     }
 
@@ -6000,8 +6200,15 @@ impl State {
                 );
             });
         }
+        // Arguments read in place, copied as the title's memory holds them at
+        // our submission (`crate::live::ARGS_SNAPSHOT`): the card runs the
+        // list 3-4 frames after the title recorded it, and the title writes
+        // the next frames' records into the same buffers meanwhile (objects
+        // gone for a frame, run L3-4 of 2026-11-30). Clamped alone, from the
+        // copy: not batched or windowed.
+        let snap = args.in_place() && len <= SNAPSHOT_MOST && crate::live::ARGS_SNAPSHOT.get();
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if split == 1 && batches() > 0 && max == 1 && count.is_none() {
+        let batch = if !snap && split == 1 && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -6010,7 +6217,7 @@ impl State {
         if batch.is_some() {
             self.window = None;
         }
-        #[cfg(feature = "diagnostics")]
+        #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
         let from_batch = batch.is_some();
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
@@ -6019,6 +6226,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            && !snap
             && split == 1
             && kind != DISPATCH
             && max == 1
@@ -6064,16 +6272,37 @@ impl State {
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
                 }
+                // The snapshot's copies (`snap`): scratch upload memory of
+                // the list, filled from the title's memory at submission.
+                let copied = |from: u64, bytes: u64| -> Option<(ID3D12Resource, u64)> {
+                    let (buffer, gpu, data) = list.scratch_held(bytes)?;
+                    list.defer_fill(data, from as *const u8, bytes as usize);
+                    // SAFETY: a live buffer.
+                    let base = unsafe { buffer.GetGPUVirtualAddress() };
+                    Some((buffer, gpu - base))
+                };
+                let snapped = if snap { copied(arguments, len) } else { None };
+                let counted = match (&counter, snap) {
+                    (Some((s, at)), true) if s.in_place() => copied(*at, 4),
+                    _ => None,
+                };
+                if snap {
+                    SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let source = snapped.as_ref().map_or((&args.buffer, offset), |(b, at)| (b, *at));
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0.
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                let count_arg = match &counted {
+                    Some((b, at)) => Some((b, *at)),
+                    None => counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                };
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
                 let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    crate::indirect::bound_ahead(list, source, (kind, step, records))
                 } else {
-                    crate::indirect::bound_split(list, (&args.buffer, offset), count_arg, (kind, step, records), split)
+                    crate::indirect::bound_split(list, source, count_arg, (kind, step, records), split)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
@@ -6139,7 +6368,7 @@ impl State {
             self.mesh_scissor(list, false);
         }
         // What the execution ran, read back once the list has run.
-        #[cfg(feature = "diagnostics")]
+        #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
         if crate::flash::on() {
             crate::flash::executed(list, p, (kind, stride, max), arguments, &args, (&bounded, at), from_batch);
         }
@@ -6822,7 +7051,15 @@ fn listed_ready(
             if kind == ResourceType::Srv {
                 listed.ready = (list.epoch(), tested.0, depth);
             }
+        } else if kind == ResourceType::Uav {
+            // (Bound, and not looked at: what it writes is not known, [`trust`].)
+            writes_unnoted(kind, listed.texture);
         }
+    } else {
+        // A slot the shader does not name, in a table it may index past
+        // its named entries: what a storing shader writes there is not
+        // declared ([`trust`]).
+        writes_unnoted(ResourceType::Uav, listed.texture);
     }
     if let Some(title) = title_first
         && listed.texture
@@ -6856,6 +7093,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
                 shadow.gpu_writes(list, address, len);
+                note_write(address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

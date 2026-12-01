@@ -422,6 +422,11 @@ impl Convolver {
         self.parts
     }
 
+    /// Frames of each channel in a block.
+    pub fn frames(&self) -> usize {
+        self.p
+    }
+
     /// Convolves one block: `input` and `output` hold `p` frames of each
     /// channel, one channel after the other, scaled by `ramp`.
     pub fn process(&mut self, input: &[f32], output: &mut [f32], ramp: Ramp) {

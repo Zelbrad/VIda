@@ -48,6 +48,10 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# Only the flash detector (`VICTORY_FLASH_WATCH=1`, trees that vanish for a
+# frame) in a release build: the shader translator stays as it is, so the
+# pipelines (and the driver's cache of them) are the release build's.
+flashwatch = ["victory-hle/flashwatch"]
 
 [lints]
 workspace = true

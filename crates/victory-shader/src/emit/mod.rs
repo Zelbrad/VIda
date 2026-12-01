@@ -477,13 +477,403 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+// (Ported from the user's VIctory-MTrv0-Ultra build, 2026-11-29: the PostFX
+// vignette (`VICTORY_NO_VIGNETTE`) and screen overlay (`VICTORY_NO_SCREEN_OVERLAY`) strips.)
+thread_local! {
+    /// Whether [`translate_plain`] patches out Rockstar's shared PostFX
+    /// `ApplyVignette` branch (`PS_Composite*_97148495` / `PS_LateComposite_f0b98a13`).
+    static NO_VIGNETTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Whether [`translate_plain`] patches out the PostFX screen overlay
+    /// branch ([`find_postfx_overlay_branch`]).
+    static NO_OVERLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Whether [`translate_plain`] takes the screen gradient out of the
+    /// PostFX composite ([`find_postfx_gradient_muls`]).
+    static NO_GRADIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the PostFX vignette and/or screen overlay patched out.
+pub fn with_postfx_strips<R>(vignette: bool, overlay: bool, f: impl FnOnce() -> R) -> R {
+    let (v, o) = (NO_VIGNETTE.replace(vignette), NO_OVERLAY.replace(overlay));
+    let out = f();
+    NO_VIGNETTE.set(v);
+    NO_OVERLAY.set(o);
+    out
+}
+
+/// Runs `f` with the PostFX composite's screen gradient taken out (or not).
+pub fn with_postfx_gradient_strip<R>(gradient: bool, f: impl FnOnce() -> R) -> R {
+    let g = NO_GRADIENT.replace(gradient);
+    let out = f();
+    NO_GRADIENT.set(g);
+    out
+}
+
+/// The PostFX composite's screen gradient (`VICTORY_NO_SCREEN_GRADIENT=1`,
+/// the timecycle's `postfx_grad_*`: at night its top is multiplied by 0.1
+/// and its bottom by 0.3, with a part the card works out from the picture;
+/// the "dark edges" VI-Patch takes away on the PS5). In
+/// `PS_Composite*_97148495` a colour from top to bottom (constants from
+/// 0x290, sixteen dwords; lerps on the pixel's height, `v_fmac_f32 g, x,
+/// v5`) and one from left to right (from 0x2d0; lerps on its width, `...,
+/// v4`) are made at the pixel's place, and before the first
+/// `s_cbranch_scc1` after the second load the scene's colour is multiplied
+/// by both, a channel at a time, in six one-word `v_mul_legacy_f32` (in a
+/// row in some variants, among other instructions in others): `a = gv * c`
+/// (`gv` last written by a lerp on v5, `c` not) and `a' = a * gh` (`a` last
+/// written by one of those, `gh` by a lerp on v4). Returns the six
+/// instructions' byte offsets and their replacements, the same multiplies
+/// by 1.0 (`a = 1.0 * c`, `a' = 1.0 * a`), so the colour goes on unchanged.
+/// Anything else (not three of each, a product taken twice) is left alone.
+fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
+    use crate::gfx10::{self, Fields, Operand};
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let load16 = |i: &gfx10::Instruction, at: i32| {
+        i.name() == Some("s_buffer_load_dwordx16")
+            && matches!(i.fields(native.wave64), Fields::Smem { data: Some(Operand::Scalar { dwords: 16, .. }), offset, .. } if offset == at)
+    };
+    let start = insns.iter().position(|i| load16(i, 0x290))?;
+    let horizontal = start + insns[start..].iter().position(|i| load16(i, 0x2d0))?;
+    let end = horizontal + insns[horizontal..].iter().position(|i| i.name() == Some("s_cbranch_scc1"))?;
+    let last_writer = |k: usize, r: u32| (start..k).rev().find(|&j| writes_vgpr(&insns[j], r));
+    let lerp_on = |k: usize, r: u32, uv: u32| {
+        last_writer(k, r).is_some_and(|j| matches!(insns[j].words.as_slice(), &[w] if w >> 25 == 0x2b && (w >> 9) & 0xff == uv))
+    };
+    // (vdst, vsrc1, src0 as a VGPR) of a one-word VOP2 v_mul_legacy_f32.
+    let mul = |i: &gfx10::Instruction| -> Option<(u32, u32, u32)> {
+        let &[w] = i.words.as_slice() else { return None };
+        let src0 = w & 0x1ff;
+        (i.name() == Some("v_mul_legacy_f32") && w >> 25 == 0x07 && src0 >= 256).then_some(((w >> 17) & 0xff, (w >> 9) & 0xff, src0 - 256))
+    };
+    let mut firsts: Vec<(usize, u32, u32)> = Vec::new();
+    let mut seconds: Vec<(usize, u32, u32, usize)> = Vec::new();
+    for k in horizontal..end {
+        let Some((d, s1, s0)) = mul(&insns[k]) else {
+            continue;
+        };
+        let pair = [(s0, s1), (s1, s0)];
+        if let Some(&(_, c)) = pair.iter().find(|&&(g, c)| lerp_on(k, g, 5) && !lerp_on(k, c, 5)) {
+            firsts.push((k, d, c));
+        } else if let Some((a, j)) = pair.iter().find_map(|&(a, h)| {
+            let j = last_writer(k, a)?;
+            (lerp_on(k, h, 4) && firsts.iter().any(|f| f.0 == j)).then_some((a, j))
+        }) {
+            seconds.push((k, d, a, j));
+        }
+    }
+    if firsts.len() != 3 || seconds.len() != 3 {
+        return None;
+    }
+    let mut paired: Vec<usize> = seconds.iter().map(|s| s.3).collect();
+    paired.sort_unstable();
+    paired.dedup();
+    if paired.len() != 3 {
+        return None;
+    }
+    const ONE: u32 = 0xf2; // the inline constant 1.0
+    let op = |vdst: u32, vsrc1: u32| 0x0e00_0000 | (vdst << 17) | (vsrc1 << 9) | ONE;
+    let mut out = [(0, 0); 6];
+    for (n, (k, d, src)) in firsts.iter().copied().chain(seconds.iter().map(|&(k, d, a, _)| (k, d, a))).enumerate() {
+        out[n] = (insns[k].offset, op(d, src));
+    }
+    Some(out)
+}
+
+/// The local-exposure grid's copy of the screen gradient: the PostFX
+/// composite picks its local exposure out of a bilateral grid by the
+/// brightness of its colour after the gradient, and
+/// `BilateralGrid:CS_ComputeLuminanceBilateralGrid_fd055897` builds that grid
+/// from the scene multiplied by the same gradient (worked out again from the
+/// same constants and lerped on the pixel's place). With the gradient taken
+/// out of the composite alone the brightness looked up is not the one the
+/// grid was built from: blocks of the grid's size, lighter or darker, show
+/// wherever bright and dark meet (the sky at trees, poles, clouds and the
+/// sun; seen 2026-11-30). So it is taken out here too: three
+/// `v_mul_legacy_f32 a = g * c` (`c` last written by an image sample, `g` by
+/// a one-word `v_fmac_f32` lerp on one register) and three `a' = a * h` (`a`
+/// one of those products, `h` a lerp on another register) in the program,
+/// made multiplies by 1.0 as in [`find_postfx_gradient_muls`]. Anything else
+/// is left alone.
+fn find_grid_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
+    use crate::gfx10;
+    if native.stage != HwStage::Cs {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let last_writer = |k: usize, r: u32| (0..k).rev().find(|&j| writes_vgpr(&insns[j], r));
+    // The register a one-word `v_fmac_f32` that last wrote `r` lerps on.
+    let lerp_on = |k: usize, r: u32| {
+        last_writer(k, r).and_then(|j| match insns[j].words.as_slice() {
+            &[w] if w >> 25 == 0x2b => Some((w >> 9) & 0xff),
+            _ => None,
+        })
+    };
+    let sampled = |k: usize, r: u32| last_writer(k, r).is_some_and(|j| insns[j].words.first().is_some_and(|w| w >> 26 == 0x3c));
+    let mul = |i: &gfx10::Instruction| -> Option<(u32, u32, u32)> {
+        let &[w] = i.words.as_slice() else { return None };
+        let src0 = w & 0x1ff;
+        (i.name() == Some("v_mul_legacy_f32") && w >> 25 == 0x07 && src0 >= 256).then_some(((w >> 17) & 0xff, (w >> 9) & 0xff, src0 - 256))
+    };
+    // (index, vdst, colour, lerp register) and (index, vdst, product, its first's index, lerp register).
+    let mut firsts: Vec<(usize, u32, u32, u32)> = Vec::new();
+    let mut seconds: Vec<(usize, u32, u32, usize, u32)> = Vec::new();
+    for k in 0..insns.len() {
+        let Some((d, s1, s0)) = mul(&insns[k]) else {
+            continue;
+        };
+        let pair = [(s0, s1), (s1, s0)];
+        if let Some((c, x)) = pair.iter().find_map(|&(g, c)| Some((c, lerp_on(k, g).filter(|_| sampled(k, c))?))) {
+            firsts.push((k, d, c, x));
+        } else if let Some((a, j, y)) = pair.iter().find_map(|&(a, h)| {
+            let j = last_writer(k, a)?;
+            firsts.iter().any(|f| f.0 == j).then_some(())?;
+            Some((a, j, lerp_on(k, h)?))
+        }) {
+            seconds.push((k, d, a, j, y));
+        }
+    }
+    if firsts.len() != 3 || seconds.len() != 3 {
+        return None;
+    }
+    let (x, y) = (firsts[0].3, seconds[0].4);
+    if x == y || firsts.iter().any(|f| f.3 != x) || seconds.iter().any(|s| s.4 != y) {
+        return None;
+    }
+    let mut paired: Vec<usize> = seconds.iter().map(|s| s.3).collect();
+    paired.sort_unstable();
+    paired.dedup();
+    if paired.len() != 3 {
+        return None;
+    }
+    const ONE: u32 = 0xf2; // the inline constant 1.0
+    let op = |vdst: u32, vsrc1: u32| 0x0e00_0000 | (vdst << 17) | (vsrc1 << 9) | ONE;
+    let mut out = [(0, 0); 6];
+    for (n, (k, d, src)) in firsts
+        .iter()
+        .map(|&(k, d, c, _)| (k, d, c))
+        .chain(seconds.iter().map(|&(k, d, a, _, _)| (k, d, a)))
+        .enumerate()
+    {
+        out[n] = (insns[k].offset, op(d, src));
+    }
+    Some(out)
+}
+
+/// Whether `i` may write VGPR `r` (by encoding; memory loads counted as
+/// writing four registers, so that a doubt never makes a match).
+fn writes_vgpr(i: &crate::gfx10::Instruction, r: u32) -> bool {
+    let Some(&w) = i.words.first() else {
+        return false;
+    };
+    let w1 = i.words.get(1).copied().unwrap_or(0);
+    let span = |base: u32, n: u32| (base..base + n).contains(&r);
+    if w >> 31 == 0 {
+        // VOP2, VOP1 (0x3f; v_readfirstlane writes an SGPR), VOPC (0x3e: VCC).
+        return match w >> 25 {
+            0x3e => false,
+            0x3f => (w >> 9) & 0xff != 2 && (w >> 17) & 0xff == r,
+            _ => (w >> 17) & 0xff == r,
+        };
+    }
+    match w >> 26 {
+        0x35 => (w >> 16) & 0x3ff >= 0x100 && w & 0xff == r, // VOP3 (compares write SGPRs)
+        0x33 => w & 0xff == r,                               // VOP3P
+        0x32 => (w >> 18) & 0xff == r,                       // VINTRP
+        0x3c => span((w1 >> 8) & 0xff, ((w >> 8) & 0xf).count_ones().max(1)), // MIMG
+        0x38 => span((w1 >> 8) & 0xff, 4),                   // MUBUF / MTBUF
+        0x36 | 0x37 => span(w1 >> 24, 4),                    // DS, FLAT / GLOBAL
+        _ => false,
+    }
+}
+
+/// Whether `container` is a PostFX composite pixel program carrying the
+/// screen gradient ([`find_postfx_gradient_muls`]), or the local-exposure
+/// grid's compute program carrying its copy ([`find_grid_gradient_muls`]).
+pub fn is_postfx_gradient_container(container: &[u8]) -> bool {
+    const GRID: &[u8] = b"ComputeLuminanceBilateralGrid";
+    let composite = container.len() <= 16_384 && container.windows(9).any(|w| w == b"Composite");
+    let grid = container.len() <= 65_536 && container.windows(GRID.len()).any(|w| w == GRID);
+    if !composite && !grid {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return false;
+    };
+    programs.iter().any(|p| {
+        (composite && find_postfx_gradient_muls(p).is_some()) || (grid && find_grid_gradient_muls(p).is_some())
+    })
+}
+
+/// The gradient multiplies [`translate_plain`] makes into multiplies by 1.0
+/// in `native`: the composite's or the grid's.
+fn gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
+    find_postfx_gradient_muls(native).or_else(|| find_grid_gradient_muls(native))
+}
+
+/// The byte offsets of the gradient multiplies a container's program would
+/// have made into multiplies by 1.0, whatever its name (a probe's view).
+#[doc(hidden)]
+pub fn gradient_sites(container: &[u8]) -> Option<(HwStage, Vec<usize>)> {
+    let c = Container::parse(container).ok()?;
+    let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    crate::native_programs(dxil.data)
+        .ok()?
+        .iter()
+        .find_map(|p| Some((p.stage, gradient_muls(p)?.iter().map(|m| m.0).collect())))
+}
+
+/// The PostFX composite's screen overlay (`VICTORY_NO_SCREEN_OVERLAY=1`): in
+/// `PS_Composite_97148495`, after the night tint, a whole-screen texture is
+/// sampled at the pixel's place (its window from the constants at 1168,
+/// 0x490) and blended over the colour by the weight at 1164 (0x48c), whose
+/// dword it loads with the three before it at 1152 (0x480):
+/// `s_buffer_load_dwordx4 s[d:d+3], _, offset=1152` ... `s_cmp_eq_u32
+/// s[d+3], 0` ... `s_cbranch_scc1` over the blend. Returns the branch's byte
+/// offset and an unconditional `s_branch` to the same place, so the blend
+/// is always left out (as when the title's weight is 0). Between the compare
+/// and the branch only vector instructions and waits may come (nothing else
+/// writes SCC).
+fn find_postfx_overlay_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+    use crate::gfx10::{self, Fields, Operand};
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let load = insns.iter().position(|i| {
+        i.name() == Some("s_buffer_load_dwordx4")
+            && matches!(i.fields(native.wave64), Fields::Smem { data: Some(Operand::Scalar { dwords: 4, .. }), offset: 1152, .. })
+    })?;
+    let Fields::Smem { data: Some(Operand::Scalar { code: d, .. }), .. } = insns[load].fields(native.wave64) else {
+        return None;
+    };
+    let weight = [Operand::Scalar { code: d.saturating_add(3), dwords: 1 }, Operand::Const(128)];
+    let cmp = load
+        + insns[load..].iter().position(|i| {
+            i.name() == Some("s_cmp_eq_u32") && matches!(i.fields(native.wave64), Fields::Sop { ref src, .. } if src.as_slice() == weight)
+        })?;
+    for i in &insns[cmp + 1..] {
+        match i.name() {
+            Some("s_cbranch_scc1") => {
+                let word = *i.words.first()?;
+                return Some((i.offset, 0xbf82_0000 | (word & 0xffff)));
+            }
+            Some(name) if name.starts_with("v_") || name == "s_waitcnt" || name == "s_nop" => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `container` is a PostFX composite pixel program carrying the
+/// screen overlay ([`find_postfx_overlay_branch`]).
+pub fn is_postfx_overlay_container(container: &[u8]) -> bool {
+    if container.len() > 16_384 || !container.windows(9).any(|w| w == b"Composite") {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return false;
+    };
+    programs
+        .iter()
+        .find(|p| p.stage == HwStage::Ps)
+        .is_some_and(|p| find_postfx_overlay_branch(p).is_some())
+}
+
+/// Finds Rockstar's shared `ApplyVignette` guard in `PS_Composite*_97148495`
+/// and `PS_LateComposite_f0b98a13`:
+/// `s_buffer_load_dwordx4 s[d:d+3], _, offset=544` -> `s_waitcnt` ->
+/// `s_cmp_eq_u32 s[d+3], 0` -> `s_cbranch_scc1 83` (`0xbf850053`), returning
+/// the branch byte offset and unconditional `s_branch 83` (`0xbf820053`).
+fn find_postfx_vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+    use crate::gfx10::{self, Fields, Operand};
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    for w in insns.windows(4) {
+        let [i0, i1, i2, i3] = w else { continue };
+        if i0.name() != Some("s_buffer_load_dwordx4")
+            || i1.name() != Some("s_waitcnt")
+            || i2.name() != Some("s_cmp_eq_u32")
+            || i3.name() != Some("s_cbranch_scc1")
+        {
+            continue;
+        }
+        let Fields::Smem {
+            data: Some(Operand::Scalar { code: d, dwords: 4 }),
+            offset: 544,
+            ..
+        } = i0.fields(native.wave64)
+        else {
+            continue;
+        };
+        let Fields::Sop { src, .. } = i2.fields(native.wave64) else {
+            continue;
+        };
+        if src.as_slice()
+            == [
+                Operand::Scalar {
+                    code: d.saturating_add(3),
+                    dwords: 1,
+                },
+                Operand::Const(128),
+            ]
+            && i3.words.first().copied() == Some(0xbf85_0053)
+        {
+            return Some((i3.offset, 0xbf82_0053));
+        }
+    }
+    None
+}
+
+/// Whether `container` is one of the PostFX composite pixel programs carrying
+/// the inline `ApplyVignette` block (`VICTORY_NO_VIGNETTE=1`).
+pub fn is_postfx_vignette_container(container: &[u8]) -> bool {
+    if container.len() > 16_384 || !container.windows(9).any(|w| w == b"Composite") {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return false;
+    };
+    programs
+        .iter()
+        .find(|p| p.stage == HwStage::Ps)
+        .is_some_and(|p| find_postfx_vignette_branch(p).is_some())
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -495,6 +885,23 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
+    if NO_VIGNETTE.get()
+        && let Some((at, word)) = find_postfx_vignette_branch(&native)
+    {
+        native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    if NO_OVERLAY.get()
+        && let Some((at, word)) = find_postfx_overlay_branch(&native)
+    {
+        native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    if NO_GRADIENT.get()
+        && let Some(muls) = gradient_muls(&native)
+    {
+        for (at, word) in muls {
+            native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').

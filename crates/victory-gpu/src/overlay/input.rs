@@ -125,7 +125,15 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
     if key_down || key_up {
         let vk = wparam as u16;
         let repeat = lparam & (1 << 30) != 0;
-        if vk == VK_F1 || vk == VK_F3 {
+        // F4 (not Alt+F4): marks a moment, the last seconds of frames to the
+        // log (`crate::marker`).
+        if vk == VK_F4 && !mods().alt && super::mark_key() {
+            if key_down && !repeat {
+                crate::marker::mark();
+            }
+            return Some(0);
+        }
+        if (vk == VK_F1 && super::menu_enabled()) || vk == VK_F3 {
             if key_down && !repeat {
                 if vk == VK_F1 {
                     super::set_menu(!super::captured());
@@ -239,7 +247,7 @@ pub(crate) fn menu_changed(open: bool) {
 /// [`message`] (no window procedure of ours in front of the title's): F1,
 /// F3 and Esc, and with the menu open the cursor and the left button.
 pub(crate) fn poll() {
-    static DOWN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+    static DOWN: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
     static AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     if SEEN.load(Relaxed) || !super::enabled() {
         return;
@@ -248,15 +256,16 @@ pub(crate) fn poll() {
     let Some(hwnd) = foreground else {
         return;
     };
-    for (i, vk) in [VK_F1, VK_F3, VK_ESCAPE, VK_LBUTTON].into_iter().enumerate() {
+    for (i, vk) in [VK_F1, VK_F3, VK_ESCAPE, VK_LBUTTON, VK_F4].into_iter().enumerate() {
         // SAFETY: a plain query.
         let down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
         if DOWN[i].swap(down, Relaxed) == down {
             continue;
         }
         match (i, down) {
-            (0, true) => super::set_menu(!super::captured()),
+            (0, true) if super::menu_enabled() => super::set_menu(!super::captured()),
             (1, true) => super::toggle_hud(),
+            (4, true) if !mods_async().alt && super::mark_key() => crate::marker::mark(),
             (2, true) if super::captured() => super::set_menu(false),
             (3, _) if super::captured() => {
                 let at = cursor_share(hwnd);

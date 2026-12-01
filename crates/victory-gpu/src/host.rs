@@ -699,6 +699,11 @@ fn sweep() {
         h.video_memory()
     });
     crate::pool::room(memory);
+    // (After the commit's sample above: the idle scratch chunks follow what
+    // the PC has left, `VICTORY_SCRATCH_BY_COMMIT`.)
+    if idle_short() {
+        trim_spare_chunks_to(SPARE_MOST);
+    }
     crate::vram::tick(memory);
     crate::pipeline::trim_library();
     // On `victory-later` (`VICTORY_SWEEP_ASIDE`, on; `0`: here): over the
@@ -1624,7 +1629,7 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) watched: crate::watchdraw::Noted,
     /// What its indirect executions ran, read back (`crate::flash`).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
     pub(crate) flash: crate::flash::Noted,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
@@ -2343,6 +2348,21 @@ const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
+/// A list's scratch chunk after its first, in bytes (`VICTORY_SCRATCH_CHUNK_KB`,
+/// [`SCRATCH_CHUNK`] by default; 256 KiB to 16 MiB, in 64 KiB steps). From
+/// eikkapine/victory-amd: with indirect batches trusted
+/// (`VICTORY_BATCH_TRUST`) more submissions are in the air and the memory
+/// they hold grew until chunks went 4 -> 1 MiB: then 26.2 -> 29.6 fps there.
+fn scratch_chunk() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_CHUNK_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(SCRATCH_CHUNK, |kb| (kb << 10).clamp(SCRATCH_FIRST, 16 << 20).next_multiple_of(64 << 10))
+    })
+}
+
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
 /// is reset or dropped, for the next list. Before, a list kept every chunk
@@ -2422,8 +2442,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                // (Under the commit's low line, `crate::commit`, the fewer.)
-                let keep = keep_freed() && !crate::residency::limited_host_ram() && !crate::commit::low();
+                // (Under the commit's low line, `crate::commit`, the fewer;
+                // with little physical memory free as well, [`idle_short`].)
+                let keep = keep_freed() && !crate::residency::limited_host_ram() && !crate::commit::low() && !idle_short();
                 let limit = if keep { SPARE_KEPT } else { SPARE_MOST };
                 spare.give(chunk, size, limit)
             } else {
@@ -2444,6 +2465,114 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// Whether the scratch chunks kept idle follow what the PC has left
+/// (`VICTORY_SCRATCH_BY_COMMIT`, on; 0: as before). From MTrv0's
+/// VIctory-AMD-UM 2bfe631: [`SPARE_KEPT`] is 1 GiB of upload memory, and
+/// it stayed kept whatever was left; below the commit's low line only new
+/// chunks were refused, those already kept stayed. Here also while the
+/// PC's physical memory is short ([`crate::commit::ram_short`]): with 62 GB
+/// of commit the commit lines are never crossed on a 32 GB PC, its RAM is
+/// what runs out. While short, [`SPARE_MOST`] is kept, as with
+/// `VICTORY_KEEP_FREED=0`.
+fn scratch_by_commit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_BY_COMMIT").is_none_or(|v| v != "0"))
+}
+
+/// Whether the PC has little memory left for what is kept idle on it now
+/// ([`scratch_by_commit`]).
+fn idle_short() -> bool {
+    scratch_by_commit() && (crate::commit::low() || crate::commit::ram_short())
+}
+
+/// Since the start: times the scratch chunks kept idle were cut to
+/// [`SPARE_MOST`] ([`idle_short`]), and the bytes let go.
+pub(crate) static SCRATCH_CUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Lets go of the scratch chunks kept idle past `most` bytes, the ones
+/// given first (a list takes the one given last).
+fn trim_spare_chunks_to(most: u64) {
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut over = spare.bytes.saturating_sub(most);
+        if over == 0 {
+            return;
+        }
+        let mut count = 0;
+        for (_, size) in &spare.kept {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(*size);
+            count += 1;
+        }
+        let freed: Vec<(Chunk, u64)> = spare.kept.drain(..count).collect();
+        spare.bytes -= freed.iter().map(|(_, s)| *s).sum::<u64>();
+        freed
+    };
+    let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    let n = SCRATCH_CUT[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let total = SCRATCH_CUT[1].fetch_add(bytes, Ordering::Relaxed) + bytes;
+    drop(freed);
+    if most > 0 && (n <= 8 || n.is_power_of_two()) {
+        tracing::info!(
+            times = n,
+            let_go_mb = bytes >> 20,
+            let_go_total_mb = total >> 20,
+            ram_free_mb = crate::commit::ram_left().map_or(0, |b| b >> 20),
+            commit_left_mb = crate::commit::headroom().map_or(0, |b| b >> 20),
+            "the PC's memory is short: idle scratch memory cut to {} MB (VICTORY_SCRATCH_BY_COMMIT)",
+            most >> 20
+        );
+    }
+}
+
+/// Whether an allocation the host refused is tried once more after what
+/// is kept idle was let go (`VICTORY_SHED_RETRY=1`; off: refused at once, as
+/// before). From MTrv0's VIctory-AMD-UM 2bfe631.
+fn shed_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHED_RETRY").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: allocations refused for which idle memory was let go
+/// ([`shed_idle`]), and the bytes of it.
+pub(crate) static SHED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The host refused `bytes` for `what` (title memory at the commit limit, a
+/// buffer or a list of ours): lets go of what nothing holds, the scratch
+/// chunks kept for the next list ([`SPARE`]) and every empty block of the
+/// texture and staging pools, and says whether the caller should try once
+/// more (`VICTORY_SHED_RETRY=1`). A refusal ended the session before: a
+/// null to the title, which faults on it, or [`fail`]. Nothing in use is
+/// touched; the next second's sweep sets the pools' rules again.
+pub fn shed_idle(what: &str, bytes: u64) -> bool {
+    if !shed_retry() {
+        return false;
+    }
+    let before = ALIVE[4].load(Ordering::Relaxed);
+    trim_spare_chunks_to(0);
+    let chunks = before.saturating_sub(ALIVE[4].load(Ordering::Relaxed));
+    let blocks = crate::pool::shed();
+    let n = SHED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    SHED[1].fetch_add(chunks + blocks, Ordering::Relaxed);
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            times = n,
+            asked = bytes,
+            scratch_chunks_let_go = chunks,
+            empty_blocks_let_go = blocks,
+            "the host refused memory for {what}: idle memory let go and the allocation tried once more (VICTORY_SHED_RETRY)"
+        );
+    }
+    true
 }
 
 /// Lets go of the scratch chunks kept idle, when the system is short of
@@ -4869,9 +4998,9 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
-        // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
-            (|| {
+        let make = || -> windows::core::Result<Prelude> {
+            // SAFETY: plain object creation.
+            unsafe {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                 let list: ID3D12GraphicsCommandList =
@@ -4879,8 +5008,12 @@ impl Host {
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
-            })()
+            }
         };
+        let mut made = make();
+        if made.is_err() && shed_idle("a host list", 0) {
+            made = make();
+        }
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
             Ok(prelude) => Some(prelude),
@@ -4953,7 +5086,7 @@ impl Host {
                 budget: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 watched: crate::watchdraw::Noted::default(),
-                #[cfg(feature = "diagnostics")]
+                #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
                 flash: crate::flash::Noted::default(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -5605,7 +5738,10 @@ impl Host {
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            f.buffer = self
+                .shared_buffer(size)
+                .or_else(|| shed_idle("the buffer shader writes are fetched into", size).then(|| self.shared_buffer(size)).flatten())
+                .map(|(buffer, data)| (buffer, data as usize, size));
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -5973,7 +6109,10 @@ impl Host {
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                work.fetched = self
+                    .shared_buffer(size)
+                    .or_else(|| shed_idle("the buffer shader writes are fetched into", size).then(|| self.shared_buffer(size)).flatten())
+                    .map(|(buffer, data)| (buffer, data as usize, size));
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -6783,7 +6922,7 @@ impl Host {
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
-        #[cfg(feature = "diagnostics")]
+        #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
         if crate::flash::on() {
             crate::flash::submitted(runs);
         }
@@ -7486,7 +7625,7 @@ impl HostList {
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
         }
-        #[cfg(feature = "diagnostics")]
+        #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
         if crate::flash::on() {
             crate::flash::closing(self);
         }
@@ -7602,7 +7741,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
-        #[cfg(feature = "diagnostics")]
+        #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
         if crate::flash::on() {
             crate::flash::ran(self);
         }
@@ -8467,7 +8606,7 @@ impl HostList {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
-        if len > SCRATCH_CHUNK {
+        if len > scratch_chunk() {
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
@@ -8482,7 +8621,7 @@ impl HostList {
             let size = if scratch_pool() && s.chunks.is_empty() && len <= SCRATCH_FIRST {
                 SCRATCH_FIRST
             } else {
-                SCRATCH_CHUNK
+                scratch_chunk()
             };
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
@@ -8551,7 +8690,7 @@ impl HostList {
     /// which keeps it), the largest mesh group count asked for, the mesh
     /// groups asked in all, the records refused and the largest cost asked
     /// for. `None` if nothing was clamped (`crate::flash`).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
     pub(crate) fn budget_notes(&self) -> Option<[u32; 5]> {
         if !self.deferred().budget_zeroed {
             return None;
@@ -11517,6 +11656,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         aside::shown();
+        crate::marker::frame_shown();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

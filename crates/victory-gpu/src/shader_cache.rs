@@ -185,9 +185,100 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+// (Ported from the user's VIctory-MTrv0-Ultra build, 2026-11-29.)
+/// `VICTORY_NO_VIGNETTE=1`: strips Rockstar's inline `ApplyVignette` block in
+/// the 13 `PS_Composite*` / `PS_LateComposite` pixel shaders, keyed only for
+/// those containers so all other cached shaders and pipelines stay untouched.
+fn no_vignette() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NO_VIGNETTE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_NO_VIGNETTE=1: PostFX composite vignette disabled");
+        }
+        on
+    })
+}
+
+/// `VICTORY_NO_SCREEN_OVERLAY=1`: leaves out the whole-screen texture the
+/// PostFX composite blends over the picture
+/// (`victory_shader::emit::is_postfx_overlay_container`; an experiment
+/// against a dark band at the top of the screen), keyed only for those
+/// containers as [`no_vignette`].
+fn no_overlay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NO_SCREEN_OVERLAY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_NO_SCREEN_OVERLAY=1: PostFX composite screen overlay left out");
+        }
+        on
+    })
+}
+
+/// `VICTORY_NO_SCREEN_GRADIENT=1`: the PostFX composite's screen gradient
+/// (the timecycle's `postfx_grad_*`, darker at the top, bottom and sides,
+/// most at night; VI-Patch's "No Dark Edges") multiplies by 1.0
+/// (`victory_shader::emit::is_postfx_gradient_container`), keyed only for
+/// those containers as [`no_vignette`].
+fn no_gradient() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NO_SCREEN_GRADIENT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_NO_SCREEN_GRADIENT=1: PostFX composite screen gradient taken out");
+        }
+        on
+    })
+}
+
+/// Which PostFX strips apply to `container` (vignette, overlay, gradient)
+/// and the mark of their cache key; `None` for none. Without the gradient
+/// the marks are the ones they always were.
+fn postfx_strips(container: &[u8]) -> Option<(bool, bool, bool, Vec<u8>)> {
+    let vignette = no_vignette() && victory_shader::emit::is_postfx_vignette_container(container);
+    let overlay = no_overlay() && victory_shader::emit::is_postfx_overlay_container(container);
+    let gradient = no_gradient() && victory_shader::emit::is_postfx_gradient_container(container);
+    let mut mark: Vec<u8> = match (vignette, overlay) {
+        (false, false) if !gradient => return None,
+        (false, false) => b"postfx".to_vec(),
+        (true, false) => b"postfx no vignette 1".to_vec(),
+        (false, true) => b"postfx no overlay 1".to_vec(),
+        (true, true) => b"postfx no vignette 1 no overlay 1".to_vec(),
+    };
+    if gradient {
+        mark.extend_from_slice(b" no gradient 1");
+    }
+    Some((vignette, overlay, gradient, mark))
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    // The PostFX composite without its vignette and/or screen overlay
+    // (`VICTORY_NO_VIGNETTE`, `VICTORY_NO_SCREEN_OVERLAY`): cached under a key
+    // of its own (the build and a mark), so plain translations stay as they are.
+    if let Some((vignette, overlay, gradient, mark)) = postfx_strips(container) {
+        let translate = |c: &[u8]| {
+            victory_shader::emit::with_postfx_gradient_strip(gradient, || {
+                victory_shader::emit::with_postfx_strips(vignette, overlay, || victory_shader::emit::translate(c))
+            })
+            .map_err(|e| e.to_string())
+        };
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 13 {
+            tracing::info!(vignette, overlay, gradient, "a PostFX composite translated without its vignette, screen overlay or screen gradient");
+        }
+        return match CACHE.get() {
+            Some(cache) => {
+                let mut key = blake3::Hasher::new();
+                key.update(&build());
+                key.update(&mark);
+                cached(cache, key.finalize().as_bytes(), container, translate, refresh_in_runs())
+            }
+            None => translate(container),
+        };
+    }
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     // A diagnostic (`VICTORY_ZERO_MIP_LOADS=<hash>,…`): the programs named
     // read zeros from every level they load (the title's culling programs:

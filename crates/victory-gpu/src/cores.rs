@@ -468,9 +468,30 @@ static TITLE: std::sync::Mutex<Vec<TitleThread>> = std::sync::Mutex::new(Vec::ne
 
 /// What a thread of the title's is set to run on: every processor of the
 /// process if they are free (and the set named is one of group 0, where all of
-/// them are), else what it named.
+/// them are), else what it named. The one thread that names a single
+/// processor, the audio mixer (console processor 13, at "time critical"), runs
+/// on any processor anyway ([`audio_free`]).
 fn title_set(named: usize, group: u16, all: usize, free: bool) -> usize {
-    if free && group == 0 && all != 0 { all } else { named }
+    let alone = named.count_ones() == 1 && audio_free();
+    if (free || alone) && group == 0 && all != 0 { all } else { named }
+}
+
+/// Whether the title's audio mixer runs on any processor
+/// (`VICTORY_TITLE_AUDIO_FREE`, on unless `0`).
+///
+/// It names console processor 13 alone, taken literally: one processor of
+/// the PC's. On a processor with two kinds of cores the high numbers are the
+/// slow ones (an i5-13500: 0-11 the six fast cores' twelve, 12-19 the eight
+/// slow cores), so the mixer ran on one slow core, beside whatever else the
+/// system put there at its priority (our XMA decoder, "time critical" too,
+/// whose passes over 50-130 voices take 5-16 ms). The convolution it runs for
+/// a block took 0.4-0.6 ms there against 0.07 ms alone on a fast core, its
+/// blocks came up to 50 a five seconds late, and the sound was choppy
+/// (2026-11-30, the user's run with the "audio mixer" lines). On any
+/// processor, "time critical" puts it ahead of everything but its peers.
+fn audio_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_AUDIO_FREE").is_none_or(|v| v != "0"))
 }
 
 /// The processor the `n`-th of the title's threads prefers when they are free:
@@ -499,6 +520,15 @@ fn title_place(t: &TitleThread, n: usize, all: usize, free: bool) -> bool {
     set.Mask = title_set(t.named.Mask, t.named.Group, all, free);
     // SAFETY: a handle kept open; plain data.
     let done = unsafe { SetThreadGroupAffinity(t.handle as _, &set, std::ptr::null_mut()) } != 0;
+    if !free && set.Mask != t.named.Mask {
+        tracing::info!(
+            thread = t.id,
+            named = format_args!("{:#x}", t.named.Mask),
+            now = format_args!("{:#x}", set.Mask),
+            done,
+            "the title's thread that names one processor (its audio mixer) runs on any (VICTORY_TITLE_AUDIO_FREE=0: on that one)"
+        );
+    }
     if done
         && free
         && t.named.Group == 0
@@ -608,10 +638,14 @@ mod tests {
     fn the_titles_threads_run_anywhere_or_where_it_says() {
         // A 9950X3D: 32 processors; what the title names there.
         let all = u32::MAX as usize;
-        for named in [0xff, 0x1f00, 0x3fff, 0x2000] {
+        for named in [0xff, 0x1f00, 0x3fff] {
             assert_eq!(title_set(named, 0, all, true), all);
             assert_eq!(title_set(named, 0, all, false), named);
         }
+        // The audio mixer names processor 13 alone: any processor, either way
+        // (`VICTORY_TITLE_AUDIO_FREE` unset).
+        assert_eq!(title_set(0x2000, 0, all, true), all);
+        assert_eq!(title_set(0x2000, 0, all, false), all);
         // Another group, or the process's set not known: as it says.
         assert_eq!(title_set(0xff, 1, all, true), 0xff);
         assert_eq!(title_set(0xff, 0, 0, true), 0xff);

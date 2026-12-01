@@ -114,6 +114,12 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     heap.blocks
         .insert(ptr as usize, Block { size, apu, layout });
     heap.by_apu.insert(apu, ptr as usize);
+    // The title's sound banks and buffers, which its mixer reads on time
+    // (VICTORY_KEEP_AUDIO_IN_RAM=1: locked into the working set). Blocks of
+    // 1 MB and more: those stay (the minimum is not lowered again).
+    if size >= 1 << 20 {
+        crate::ram::keep(ptr, size, "the title's audio memory");
+    }
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -326,6 +332,8 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Reusable per-frame decode buffer to avoid heap allocation per XMA frame.
+    pcm_scratch: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -425,6 +433,7 @@ impl Xma {
         *slot = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            pcm_scratch: Vec::with_capacity(xma::FRAME_SAMPLES * 2),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -496,18 +505,97 @@ impl Xma {
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
+        let mut dry = 0;
         for index in 0..self.voices.len() as u32 {
             if let (Some(context), Some(voice)) =
                 (self.context(index), &mut *lock(&self.voices[index as usize]))
             {
+                // Dry: the title has taken every block written and there is
+                // room (write block = read block, room bit set) on a voice
+                // that has played and not ended: it ran out before this pass.
+                let size = context.field(0, 22, 5);
+                if size > 0
+                    && voice.trace.produced > 0
+                    && !voice.ended
+                    && context.field(1, 31, 1) == 1
+                    && context.field(0, 27, 5) % size == context.field(9, 0, 5) % size
+                {
+                    dry += 1;
+                }
                 pump(context, voice);
                 active += 1;
             }
         }
+        lock(&PUMP_TIMING).dry += dry;
         let took = start.elapsed();
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        note_pump(start, took, active);
+    }
+}
+
+/// The decoder's timing, for the log every 5 s: it should pass over the
+/// voices about every millisecond; a wait of more than 5 ms between passes
+/// means its thread was kept off the processor (rings may run dry: heard
+/// as a cut). (Added 2026-11-30 against choppy sound.)
+struct PumpTiming {
+    /// Voices found run dry (see `pump`).
+    dry: u64,
+    since: Option<Instant>,
+    last: Option<Instant>,
+    passes: u64,
+    waits_over_5ms: u64,
+    longest_wait: std::time::Duration,
+    longest_pass: std::time::Duration,
+    most_voices: u32,
+}
+
+static PUMP_TIMING: Mutex<PumpTiming> = Mutex::new(PumpTiming {
+    dry: 0,
+    since: None,
+    last: None,
+    passes: 0,
+    waits_over_5ms: 0,
+    longest_wait: std::time::Duration::ZERO,
+    longest_pass: std::time::Duration::ZERO,
+    most_voices: 0,
+});
+
+fn note_pump(start: Instant, took: std::time::Duration, active: u32) {
+    use std::time::Duration;
+    let mut t = lock(&PUMP_TIMING);
+    let since = *t.since.get_or_insert(start);
+    if let Some(wait) = t.last.replace(start).map(|l| start - l) {
+        if wait > Duration::from_millis(5) {
+            t.waits_over_5ms += 1;
+        }
+        t.longest_wait = t.longest_wait.max(wait);
+    }
+    t.passes += 1;
+    t.longest_pass = t.longest_pass.max(took);
+    t.most_voices = t.most_voices.max(active);
+    if start - since >= Duration::from_secs(5) {
+        let ms = |d: Duration| (d.as_secs_f64() * 10_000.0).round() / 10.0;
+        tracing::info!(
+            passes = t.passes,
+            voices_run_dry = t.dry,
+            waits_over_5ms = t.waits_over_5ms,
+            longest_wait_ms = ms(t.longest_wait),
+            longest_pass_ms = ms(t.longest_pass),
+            most_voices = t.most_voices,
+            "audio XMA decoder, last 5 s: passes over the voices, waits between passes over 5 ms, the longest wait, the longest pass, most voices playing"
+        );
+        *t = PumpTiming {
+            dry: 0,
+            since: Some(start),
+            last: t.last,
+            passes: 0,
+            waits_over_5ms: 0,
+            longest_wait: Duration::ZERO,
+            longest_pass: Duration::ZERO,
+            most_voices: 0,
+        };
     }
 }
 
@@ -563,11 +651,11 @@ fn pump(context: Context, voice: &mut Voice) {
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 /// Whether an ended XMA voice goes on when the title gives it input again,
-/// and only whole blocks are published (`VICTORY_XMA_REFILL=1`, from
-/// codec-d/cool_fox fabb872a; off by default).
+/// and only whole blocks are published (`VICTORY_XMA_REFILL=0` disables;
+/// on by default to prevent streaming voices dying after low-FPS underruns).
 fn xma_refill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_none_or(|v| v != "0"))
 }
 
 fn decode(context: Context, voice: &mut Voice) -> bool {
@@ -625,9 +713,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let pcm = &mut voice.pcm_scratch;
+    pcm.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -704,10 +793,32 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    // Run above every thread that can fill the processors at
+                    // low FPS, so XMA ring refills are never starved: here the
+                    // submitting thread runs at "highest" (VICTORY_LANE_PRIORITY)
+                    // and so do the title's eight job workers, so "highest"
+                    // only shared the processor with them and the sound cut
+                    // out with the frame rate. "Time critical", like the
+                    // title's own audio thread; the work is light (a pump
+                    // every millisecond). `VICTORY_XMA_PRIORITY=highest`: as
+                    // before.
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                            THREAD_PRIORITY_TIME_CRITICAL,
+                        };
+                        let highest = std::env::var("VICTORY_XMA_PRIORITY").is_ok_and(|v| v.trim() == "highest");
+                        let priority = if highest { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_TIME_CRITICAL };
+                        // SAFETY: sets only this audio decoder thread's priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        tracing::info!(priority, "XMA decoder thread priority (VICTORY_XMA_PRIORITY=highest: 2)");
+                    }
                     loop {
                         xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono,
+                        // and only 1.33 ms at 48 kHz stereo.
+                        std::thread::park_timeout(std::time::Duration::from_millis(1));
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
@@ -1321,6 +1432,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            pcm_scratch: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {

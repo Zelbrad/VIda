@@ -654,6 +654,281 @@ fn make_neutral(stand: Stand, opaque: bool) -> Option<ID3D12Resource> {
     }
 }
 
+/// The title's CPU occlusion image (`CS_InitDepthPyramidWithCpuOcclusion3x3`
+/// reads it: 128x72 R32_FLOAT, linear depths about 1 to 2,300): a view of
+/// it that would be null while its texture waits reads 0, an occluder
+/// nearer than anything, and the GPU's occlusion culling then drops most of
+/// the scene for that frame (trees, buildings, vehicles gone for a blink:
+/// flash watch, runs L3-4 and L3-5 of 2026-11-30). With
+/// `VICTORY_OCCLUSION_FAR` (on; the menu) it gets a 1x1 texture of a depth
+/// farther than anything instead: no CPU occluders for that frame.
+const OCCLUSION_SIZE: (u64, u32) = (128, 72);
+const OCCLUSION_FAR_DEPTH: f32 = 1.0e6;
+
+/// Views of the occlusion image that would have been null: since the start
+/// (given the far stand-in, left null), and by the frame they were made in
+/// ([`occlusion_nulls_in`]).
+pub(crate) static OCCLUSION_NULLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+const OCCLUSION_RING: usize = 64;
+static OCCLUSION_FRAMES: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); OCCLUSION_RING] =
+    [const { (std::sync::atomic::AtomicU64::new(u64::MAX), std::sync::atomic::AtomicU64::new(0)) }; OCCLUSION_RING];
+
+/// Views of the occlusion image that would have been null in `frame`
+/// (`crate::frame::current` when they were made), if still kept.
+#[cfg_attr(not(any(feature = "diagnostics", feature = "flashwatch")), allow(dead_code))]
+pub(crate) fn occlusion_nulls_in(frame: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (tag, n) = &OCCLUSION_FRAMES[frame as usize % OCCLUSION_RING];
+    if tag.load(Relaxed) == frame { n.load(Relaxed) } else { 0 }
+}
+
+fn note_occlusion_null(far: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    OCCLUSION_NULLS[usize::from(!far)].fetch_add(1, Relaxed);
+    let frame = crate::frame::current();
+    let (tag, n) = &OCCLUSION_FRAMES[frame as usize % OCCLUSION_RING];
+    if tag.swap(frame, Relaxed) != frame {
+        n.store(0, Relaxed);
+    }
+    n.fetch_add(1, Relaxed);
+}
+
+/// Whether `view` (of host DXGI `format`, view `dimension`) is of the
+/// occlusion image: 2D, R32_FLOAT, 128x72.
+fn is_occlusion_image(view: &View, format: u32, dimension: u32) -> bool {
+    const TEXTURE2D: u32 = 4;
+    if dimension != TEXTURE2D || DXGI_FORMAT(format as i32) != DXGI_FORMAT_R32_FLOAT {
+        return false;
+    }
+    let size = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => crate::resource::placed_size(resource),
+        View::Shader(resource, _) if *resource != 0 => crate::resource::texture_size(*resource as crate::object::This),
+        _ => None,
+    };
+    size == Some(OCCLUSION_SIZE)
+}
+
+/// Stand-ins by the frame they were made in (flash watch; level 4 of
+/// 2026-12-01, the far-tree impostors that still vanish for a frame with
+/// the occlusion image's fallback on): every gray, far and null view
+/// [`neutral_for`] and [`null_for`] give, by view kind, format, size and
+/// the line of this file that asked, so the flash watch prints, around a
+/// frame that lost vegetation, which inputs stood in then ([`standins::around`]).
+/// The occlusion image was without its texture in nearly every frame and
+/// the loss came only some of them: so the steady ones are printed too.
+#[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
+pub(crate) mod standins {
+    use super::View;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    pub(super) const GRAY: u8 = 0;
+    pub(super) const FAR: u8 = 1;
+    pub(super) const NULL: u8 = 2;
+    const WHATS: [&str; 3] = ["gray", "far", "null"];
+    const KINDS: [&str; 6] = ["SRV", "placed SRV", "UAV", "placed UAV", "CBV", "sampler"];
+
+    /// What was given, view kind, PC DXGI format, dimension, width (bytes
+    /// for buffers), height, line of host.rs.
+    type Key = (u8, u8, u32, u32, u64, u32, u32);
+    const RING: usize = 64;
+    static FRAMES: Mutex<Vec<(u64, HashMap<Key, u32>)>> = Mutex::new(Vec::new());
+
+    fn shape(view: &View) -> (u8, u32, u32, u64, u32) {
+        let pc = crate::resource::pc_format;
+        let size_of = |r: usize| {
+            if r == 0 {
+                return (0, 0);
+            }
+            let this = r as crate::object::This;
+            crate::resource::texture_size(this)
+                .or_else(|| crate::resource::buffer_bytes(this).map(|(_, bytes)| (bytes, 0)))
+                .unwrap_or((0, 0))
+        };
+        match view {
+            View::Shader(r, desc) => {
+                let (format, dimension) = desc.map_or((0, 0), |d| (pc(d[0]), d[1]));
+                let (w, h) = size_of(*r);
+                (0, format, dimension, w, h)
+            }
+            View::Unordered(r, _, desc) => {
+                let (format, dimension) = desc.map_or((0, 0), |d| (pc(d[0]), d[1]));
+                let (w, h) = size_of(*r);
+                (2, format, dimension, w, h)
+            }
+            View::Placed(unordered, resource, desc) => {
+                let (w, h) = crate::resource::placed_size(resource).unwrap_or((0, 0));
+                (if *unordered { 3 } else { 1 }, pc(desc[0]), desc[1], w, h)
+            }
+            View::Constant(_, bytes) => (4, 0, 0, u64::from(*bytes), 0),
+            View::Sampler(_) | View::ConsoleSampler(_) => (5, 0, 0, 0, 0),
+        }
+    }
+
+    /// Notes a stand-in `what` given for `view`, asked from host.rs `line`.
+    pub(super) fn note(what: u8, view: &View, line: u32) {
+        if !crate::flash::on() {
+            return;
+        }
+        let (kind, format, dimension, w, h) = shape(view);
+        let frame = crate::frame::current();
+        let mut frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if frames.is_empty() {
+            frames.resize_with(RING, || (u64::MAX, HashMap::new()));
+        }
+        let slot = &mut frames[frame as usize % RING];
+        if slot.0 != frame {
+            slot.0 = frame;
+            slot.1.clear();
+        }
+        *slot.1.entry((what, kind, format, dimension, w, h, line)).or_insert(0) += 1;
+    }
+
+    fn label(key: &Key) -> String {
+        let (what, kind, format, dimension, w, h, line) = *key;
+        let size = match (kind, h) {
+            (4, _) | (_, 0) if w > 0 => format!("{w} bytes"),
+            _ if w > 0 => format!("{w}x{h}"),
+            _ => "size unknown".into(),
+        };
+        format!(
+            "{} {} DXGI {format} dim {dimension} {size} host.rs:{line}",
+            WHATS[usize::from(what)],
+            KINDS[usize::from(kind)]
+        )
+    }
+
+    /// Lines for the flash watch about lost frame `lost` (stand-ins by the
+    /// frame they were made in, `lost`-3 to `lost`+1): the totals; the
+    /// kinds made in `lost`-1 or `lost` far more often than in the frames
+    /// around; the most common kinds of `lost` (steady ones included).
+    pub(crate) fn around(lost: u64) -> Vec<String> {
+        if lost < 3 {
+            return Vec::new();
+        }
+        let frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let get = |k: u64| frames.get(k as usize % RING).filter(|s| s.0 == k).map(|s| &s.1);
+        let ks: Vec<u64> = (lost - 3..=lost + 1).collect();
+        let total = |k: u64, what: u8| {
+            get(k).map_or(0, |m| m.iter().filter(|(key, _)| key.0 == what).map(|(_, &n)| u64::from(n)).sum::<u64>())
+        };
+        let totals: Vec<String> = ks
+            .iter()
+            .map(|&k| match get(k) {
+                Some(_) => format!("f{k} gray {} far {} null {}", total(k, GRAY), total(k, FAR), total(k, NULL)),
+                None => format!("f{k} none"),
+            })
+            .collect();
+        let mut out = vec![format!("stand-ins by frame made: {}", totals.join(", "))];
+        let counts = |key: &Key| -> Vec<u32> {
+            ks.iter().map(|&k| get(k).and_then(|m| m.get(key)).copied().unwrap_or(0)).collect()
+        };
+        let mut keys: Vec<Key> = [lost - 1, lost].iter().filter_map(|&k| get(k)).flat_map(|m| m.keys().copied()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        // Made more in the frame before or the lost one than in any of the
+        // others (twice, and by 2 or more).
+        let mut burst: Vec<(u32, Key, Vec<u32>)> = keys
+            .iter()
+            .filter_map(|key| {
+                let c = counts(key);
+                let base = c[0].max(c[1]).max(c[4]);
+                let peak = c[2].max(c[3]);
+                (peak >= base.saturating_mul(2) + 2).then(|| (peak - base, *key, c))
+            })
+            .collect();
+        burst.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        if burst.is_empty() {
+            out.push("stand-ins made more often in the frame before or the lost one: none".into());
+        }
+        for (_, key, c) in burst.iter().take(12) {
+            out.push(format!("stand-in burst {}: {:?} (f-3 .. f+1)", label(key), c));
+        }
+        let mut steady: Vec<(u32, Key)> = get(lost).map_or(Vec::new(), |m| m.iter().map(|(k, &n)| (n, *k)).collect());
+        steady.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Gray stand-ins of colour textures are many and harmless: nulls,
+        // far ones and grays of non-SRVs first.
+        steady.sort_by_key(|(_, key)| key.0 == GRAY && key.1 == 0);
+        for (_, key) in steady.iter().take(16) {
+            out.push(format!("stand-in in the lost frame {}: {:?} (f-3 .. f+1)", label(key), counts(key)));
+        }
+        out
+    }
+}
+
+static FAR_OCCLUSION: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+
+/// The 1x1 R32_FLOAT texture of [`OCCLUSION_FAR_DEPTH`].
+fn far_occlusion() -> Option<&'static ID3D12Resource> {
+    FAR_OCCLUSION.get_or_init(make_far_occlusion).as_ref()
+}
+
+fn make_far_occlusion() -> Option<ID3D12Resource> {
+    let host = host()?;
+    let device = &host.device;
+    let (from, data) = host.upload_buffer(256)?;
+    // SAFETY: the buffer's mapping; plain creation and recording, waited
+    // for before it returns (as `make_neutral`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(OCCLUSION_FAR_DEPTH.to_le_bytes().as_ptr(), data, 4);
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&made),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&from),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R32_FLOAT,
+                        Width: 1,
+                        Height: 1,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        queue.Signal(&fence, 1).ok()?;
+        // (Without an event: this waits.)
+        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+        Some(made)
+    }
+}
+
 /// Whether a slot written with a view of a texture that is on the card
 /// already, whole and as title memory has it, shows it at once
 /// (`VICTORY_SHOW_KNOWN`, on; `0`: when the texture pass gets to it, as
@@ -724,7 +999,14 @@ pub(crate) fn wait_standin() -> bool {
 ///   texture has the shape of: [`neutral_for`] says so itself.
 fn waits_gray(view: &View) -> bool {
     wait_standin() && is_texture_view(view) && match view {
-        View::Placed(_, _, desc) => placed_address(desc) != 0,
+        // (Address 0: before level 4 of 2026-12-01, left null, "the title
+        // writes the slot again when the texture has some". It does not
+        // always: vehicles' material textures (BC7, BC5, BC1, BC6H, 256 to
+        // 1,024 texels) at address 0 stayed null for minutes, read black
+        // with alpha 0: black bodywork, panels cut out. With
+        // `VICTORY_ADDRESS0_STANDIN` (on; the menu) they show the gray
+        // stand-in.)
+        View::Placed(_, _, desc) => placed_address(desc) != 0 || crate::live::ADDRESS0_STANDIN.get(),
         View::Shader(0, _) => false,
         View::Shader(resource, _) => crate::resource::title_fills(*resource as crate::object::This),
         _ => false,
@@ -1094,6 +1376,87 @@ fn null_other(view: &View, dimension: u32) {
     *NULL_OTHERS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(0) += 1;
 }
 
+/// Integer and data-format null views ([`NULL_KINDS`] 0 and 4) by whether
+/// integer, the host's DXGI format, the view's dimension and the line of
+/// this file that asked [`neutral_for`] (which says why: waiting, no room,
+/// memory gone...). Added 2026-11-30: ~770 integer ones in the 0.7 s trees
+/// vanished for.
+static NULL_FORMATS: std::sync::LazyLock<Mutex<std::collections::HashMap<(bool, u32, u32, u32), u64>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+fn null_format(integer: bool, format: u32, dimension: u32, line: u32) {
+    *NULL_FORMATS.lock().unwrap_or_else(|e| e.into_inner()).entry((integer, format, dimension, line)).or_insert(0) += 1;
+}
+
+/// Integer-format slots made null as their new texture waits (the slot
+/// written, [`HostHeap::mirror`]), by what the slot showed until then: so
+/// whether keeping the old one could have stood for the new (added
+/// 2026-11-30, the trees that vanish for a blink: R8G8B8A8_UINT 2D, 3 of 4
+/// F4 marks).
+static NULL_OLD: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+const NULL_OLD_NAMES: [&str; 8] = [
+    "showed nothing",
+    "its old view unknown",
+    "showed no texture",
+    "the same texture",
+    "the same texture moved",
+    "the same texture in another size",
+    "another texture of the same format",
+    "another texture of another format or none to read",
+];
+
+fn note_null_old(view: &View, shown: u64) {
+    if !(neutral_kinds() && view_shape(view).is_some_and(|(f, _)| integer_format(crate::resource::pc_format(f)))) {
+        return;
+    }
+    let which = if shown == 0 {
+        0
+    } else {
+        match view_at(shown as u32, (shown >> 32) as u32) {
+            None => 1,
+            Some(old) if !is_texture_view(&old) => 2,
+            Some(old) => match kin(&old, view) {
+                Kin::Same => 3,
+                Kin::Moved => 4,
+                Kin::Sized => 5,
+                Kin::Other if view_shape(&old).is_some() && view_shape(&old) == view_shape(view) => 6,
+                Kin::Other | Kin::None => 7,
+            },
+        }
+    };
+    NULL_OLD[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`NULL_OLD`] as text.
+pub(crate) fn null_old_text() -> String {
+    let parts: Vec<String> = NULL_OLD
+        .iter()
+        .zip(NULL_OLD_NAMES)
+        .filter_map(|(n, name)| {
+            let n = n.load(std::sync::atomic::Ordering::Relaxed);
+            (n > 0).then(|| format!("{n} {name}"))
+        })
+        .collect();
+    if parts.is_empty() { "none".into() } else { parts.join(", ") }
+}
+
+/// The most common integer and data-format null views, for the stand-in
+/// line and the F4 marker.
+pub(crate) fn null_formats_text() -> String {
+    let formats = NULL_FORMATS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<_> =
+        formats.iter().map(|(&(integer, format, dimension, line), &n)| (n, integer, format, dimension, line)).collect();
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    let parts: Vec<String> = all
+        .iter()
+        .take(10)
+        .map(|(n, integer, format, dimension, line)| {
+            format!("{n} {} DXGI {format} dim {dimension} from host.rs:{line}", if *integer { "integer" } else { "data" })
+        })
+        .collect();
+    if parts.is_empty() { "none".into() } else { parts.join(", ") }
+}
+
 /// The most common "other" null views, for the stand-in line.
 fn null_others_text() -> String {
     let others = NULL_OTHERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1115,7 +1478,8 @@ fn default_kinds() -> bool {
 /// Makes the descriptor of a gray stand-in ([`neutral_of`]) for a slot of
 /// `view` at `at`, of the view's dimension (2D textures and arrays; with
 /// [`neutral_kinds`] 1D, 3D and cubes too, but no integer view); else a null
-/// one of its kind.
+/// one of its kind. (`track_caller`: [`NULL_FORMATS`] notes who asked.)
+#[track_caller]
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     const TEXTURE1D: u32 = 2;
     const TEXTURE1D_ARRAY: u32 = 3;
@@ -1216,6 +1580,29 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         if why == 3 {
             null_other(view, dimension);
         }
+        if why == 0 || why == 4 {
+            null_format(why == 0, crate::resource::pc_format(format), dimension, std::panic::Location::caller().line());
+        }
+        // The CPU occlusion image: far, not 0 ([`OCCLUSION_SIZE`]).
+        if why == 4 && is_occlusion_image(view, crate::resource::pc_format(format), dimension) {
+            let far = if crate::live::OCCLUSION_FAR.get() { far_occlusion().zip(host()) } else { None };
+            note_occlusion_null(far.is_some());
+            if let Some((texture, host)) = far {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                // SAFETY: a slot of our heap, a live texture.
+                unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+                #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
+                standins::note(standins::FAR, view, std::panic::Location::caller().line());
+                return Some(texture.clone());
+            }
+        }
         null_for(view, at);
         return None;
     };
@@ -1225,6 +1612,8 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     };
     // SAFETY: a slot of our heap, a live texture.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
+    standins::note(standins::GRAY, view, std::panic::Location::caller().line());
     Some(texture.clone())
 }
 
@@ -1286,7 +1675,7 @@ pub(crate) fn neutral_line() -> String {
         by[4][0],
         by[4][1],
     );
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
     if let Some([other, unmapped, partly, queued, flip, tabled, stuck]) =
         super::with_view_heap_of(|title, host| host.neutral_waits(|index| title.handle(index)))
     {
@@ -1298,9 +1687,13 @@ pub(crate) fn neutral_line() -> String {
             FLIP_AWAY.load(Relaxed)
         );
     }
-    #[cfg(feature = "diagnostics")]
-    for slot in super::with_view_heap_of(|title, host| host.neutral_longest(3, crate::host::now_ms(), |index| title.handle(index))).unwrap_or_default() {
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
+    for slot in super::with_view_heap_of(|title, host| host.neutral_longest(8, crate::host::now_ms(), |index| title.handle(index))).unwrap_or_default() {
         tracing::info!("a slot gray for long: {slot}");
+    }
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
+    for slot in super::with_view_heap_of(|title, host| host.null_longest(8, crate::host::now_ms(), |index| title.handle(index))).unwrap_or_default() {
+        tracing::info!("a slot black for long (null, memory away): {slot}");
     }
     format!(
         "slots showing a gray stand-in now: {now} ({had} of them after having shown a texture), the longest for {longest} ms; \
@@ -1316,7 +1709,7 @@ pub(crate) fn neutral_line() -> String {
          known), {} given the stand-in as their old copy changed; of the slots given the stand-in for want of room, \
          {} had a texture of the same description elsewhere, {} of another size, {} another; null views given: \
          {} integer, {} multisampled, {} no description (VICTORY_DEFAULT_STANDIN={}), {} of data formats \
-         (VICTORY_STANDIN_PICTURES={}), {} other ({}); slots that \
+         (VICTORY_STANDIN_PICTURES={}), {} other ({}); integer and data null views by format: {}; integer ones made null as their new texture waited, by what the slot showed: {}; slots that \
          went on showing another texture until the new one was shown (VICTORY_KEEP_OTHER={}): {} kept, refused {} \
          (another dimension or format) and {} (the copy's fills not told), {} given the stand-in after {} ms; stand-in alpha 1 (VICTORY_STANDIN_OPAQUE): {}; \
          slots written with another view of the texture they show, once its memory had changed: {}, of {} asked {} had a copy with \
@@ -1356,6 +1749,8 @@ pub(crate) fn neutral_line() -> String {
         u8::from(standin_pictures()),
         NULL_KINDS[3].load(Relaxed),
         null_others_text(),
+        null_formats_text(),
+        null_old_text(),
         u8::from(keep_other()),
         OTHER_COUNTS[0].load(Relaxed),
         OTHER_COUNTS[1].load(Relaxed),
@@ -1504,6 +1899,11 @@ fn keep_other() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_KEEP_OTHER"))
+}
+
+/// [`keep_other`] also for another colour format (live, the F1 menu).
+fn keep_other_any_format() -> bool {
+    crate::live::KEEP_OTHER_ANY_FORMAT.get()
 }
 
 /// The most a slot shows another texture by [`keep_other`]
@@ -2207,6 +2607,16 @@ impl TextureQueue {
         }
         let write = self.next_write();
         let (since, waited, away) = self.kept(index);
+        // A table's slot the title writes again every frame (vehicles' own
+        // textures, level 4 of 2026-12-01) had its due frame moved
+        // [`TABLED_GRACE`] on at each write, so it was never due: gray (cars
+        // black or with panels gone) for minutes though its texture was
+        // there whole. With `VICTORY_TABLED_FIRST_DUE` (on; the menu) a
+        // write keeps the earlier due frame of the wait it joins.
+        let due = match self.slots.get(&index) {
+            Some(w) if due != 0 && w.due < due && crate::live::TABLED_FIRST_DUE.get() => w.due,
+            _ => due,
+        };
         self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
     }
 
@@ -4056,7 +4466,18 @@ impl HostHeap {
         let (Some(a), Some(b)) = (view_shape(old), view_shape(view)) else {
             return refuse(1);
         };
-        if a != b {
+        // (With `VICTORY_KEEP_OTHER_ANY_FORMAT`, level 4: of another format
+        // too, so long as both are colour formats of the same view
+        // dimension: the slot's old view carries its own format, and a
+        // colour texture stands for another for at most a second far better
+        // than the gray stand-in. Run 6 of level 3 refused 63,592 such slots
+        // for "another dimension or format" and kept 581: the textures that
+        // go gray and back for a blink, F4 marks of 2026-12-01.)
+        let colour = |f: u32| {
+            let f = crate::resource::pc_format(f);
+            !integer_format(f) && gray_fits(f)
+        };
+        if a != b && !(keep_other_any_format() && a.1 == b.1 && colour(a.0) && colour(b.0)) {
             return refuse(1);
         }
         let shows = self.kept.get(index as usize).map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
@@ -4396,7 +4817,7 @@ impl HostHeap {
     /// textures picked by index; mapped, and it is in no queue and no flip is
     /// on its way (a table's slot waits for its draw; another would stay
     /// gray). `handle`: where the title's record of a slot lies.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
     pub(crate) fn neutral_waits(&self, handle: impl Fn(u32) -> Option<u64>) -> [u64; 7] {
         let own = std::ptr::from_ref(self) as usize;
         let slots: Vec<u32> = {
@@ -4441,7 +4862,7 @@ impl HostHeap {
     /// most `most` of those at it for five seconds or more: what each is and
     /// what the queue has of it. (After [`HostHeap::neutral_census`], which
     /// forgets those that show something else by now.)
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
     pub(crate) fn neutral_longest(&self, most: usize, now: u64, handle: impl Fn(u32) -> Option<u64>) -> Vec<String> {
         let own = std::ptr::from_ref(self) as usize;
         let mut slots: Vec<(u64, u32, bool)> = {
@@ -4452,6 +4873,90 @@ impl HostHeap {
                 .map(|(&(_, index), &(since, had))| (since, index, had))
                 .collect()
         };
+        slots.sort_unstable();
+        slots.truncate(most);
+        slots
+            .into_iter()
+            .map(|(since, index, had)| {
+                let words = handle(index).map(|at| {
+                    // SAFETY: the handle is a descriptor slot in title memory.
+                    unsafe { (at as *const [u32; 3]).read_unaligned() }
+                });
+                let view = handle(index).and_then(super::view);
+                let what = match &view {
+                    Some(View::Placed(false, resource, desc)) => {
+                        let (at, first) = (placed_address(desc), crate::resource::first_mip(desc));
+                        let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(0);
+                        let mapped = if at == 0 { 0 } else { crate::texture::mapped_bytes(at as *const u8, len as usize) };
+                        let copy = crate::resource::placed_known(at, resource).map(|t| crate::resource::copy_covers(t, first));
+                        format!(
+                            "a placed texture at {at:#x}, {}x{}x{} levels {} format {}, from level {first}, {mapped} of {len} bytes mapped, changed at frame {:?}, its copy has the level: {copy:?}",
+                            resource[4],
+                            resource[6],
+                            resource[7] & 0xffff,
+                            resource[7] >> 16,
+                            resource[8],
+                            crate::soft::texture_pages(at as usize, len as usize).1,
+                        )
+                    }
+                    Some(View::Placed(true, ..)) => "an unordered view placed in memory".to_owned(),
+                    Some(View::Shader(0, _)) => "the title's null view".to_owned(),
+                    Some(View::Shader(r, _)) => match crate::resource::buffer_bytes(*r as crate::object::This) {
+                        Some((_, bytes)) => format!("a buffer of {bytes} bytes"),
+                        None => format!(
+                            "a texture object {r:#x}, filled by the title: {}, with a host copy: {}",
+                            crate::resource::title_fills(*r as crate::object::This),
+                            crate::resource::copy_state(*r as crate::object::This).is_some_and(|c| c.0 == 2)
+                        ),
+                    },
+                    Some(_) => "another kind of view".to_owned(),
+                    None => format!("no view of ours: {words:x?}"),
+                };
+                let queue = match self.textures.of(index).slots.get(&index) {
+                    Some(w) => format!(
+                        "in the queue: due at frame {}, written in {}, {} looks, {} bytes of it uploaded, away since {}",
+                        w.due, w.written, w.looks, w.mapped, w.away
+                    ),
+                    None => "not in the queue".to_owned(),
+                };
+                format!(
+                    "slot {index}, {:.1} s{}: {what}; {queue}; a table's at {} (frame {})",
+                    now.saturating_sub(since) as f64 / 1000.0,
+                    if had { ", had shown a texture" } else { "" },
+                    self.tabled_stamp(index),
+                    crate::frame::current()
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
+    pub(crate) fn null_longest(&self, most: usize, now: u64, handle: impl Fn(u32) -> Option<u64>) -> Vec<String> {
+        // The queue's slots that wait for their memory (a look found it
+        // away) and show nothing: a null view, black with alpha 0 (cars
+        // black with panels gone, level 4 of 2026-12-01), since their wait
+        // began.
+        use windows::core::Interface;
+        let stands: Vec<*mut std::ffi::c_void> =
+            NEUTRALS.iter().filter_map(|n| n.get().and_then(Option::as_ref)).map(Interface::as_raw).collect();
+        let mut waits: Vec<(u64, u32, bool)> = Vec::new();
+        self.textures.each(|textures| {
+            waits.extend(
+                textures
+                    .slots
+                    .iter()
+                    .filter(|(_, w)| w.checked.2 == 0 && w.looks > 0 && w.mapped == 0)
+                    .map(|(&index, w)| (w.since, index, false)),
+            );
+        });
+        let mut slots: Vec<(u64, u32, bool)> = waits
+            .into_iter()
+            .filter(|&(_, index, _)| {
+                let raw = self.kept.get(index as usize).map_or(std::ptr::null_mut(), |p| p.load(std::sync::atomic::Ordering::Acquire));
+                self.made.get(index).unwrap_or(0) == 0 && (raw.is_null() || !stands.contains(&raw))
+            })
+            .collect();
+        let _ = &now;
         slots.sort_unstable();
         slots.truncate(most);
         slots
@@ -5656,6 +6161,9 @@ impl HostHeap {
             if !made && !self.sampler {
                 if standin {
                     stand = neutral_for(&view, self.at(index));
+                    if stand.is_none() {
+                        note_null_old(&view, shown);
+                    }
                 } else {
                     null_for(&view, self.at(index));
                 }
@@ -6039,12 +6547,58 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
             Some((data as u64, len))
         }
-        View::Placed(_, resource, desc) if resource[0] == 1 => Some((
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
-        )),
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Some((
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                if width == 0 { placed_width(view) } else { width },
+            ))
+        }
         _ => None,
     }
+}
+
+/// The bytes of a buffer the title placed whose resource description has no
+/// width (0), by its view: up to the end of the elements the view shows; 0
+/// where the view shows none either. From MTrv0's VIctory-AMD-UM (base
+/// 07b7bc1, `VICTORY_PLACED_BY_VIEW`).
+///
+/// The title's culling programs for props and trees (`CS_Prop_BatchCull`,
+/// `CS_Tree_BatchCull`, `CS_Tree_BatchCull_ImposterOnly`) store the records
+/// of what they let through into such a view (their Uav at root 1, dword
+/// 16; four dwords a record), and count them into two others that do have a
+/// width. Made null, the records were lost and the counts were not: what
+/// came after drew by right counts over records nobody had written, and
+/// props, plants and trees were there or not by where the camera pointed
+/// (MTrv0's runs cull-views to occl-always, 2026-11-26). The console's card
+/// does not ask the description how wide the memory is.
+/// `VICTORY_PLACED_BY_VIEW=0`: such a view is null, as before.
+fn placed_width(view: &View) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let View::Placed(unordered, resource, desc) = view else {
+        return 0;
+    };
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = buffer_range(view)
+        .filter(|&(start, bytes)| bytes != 0 && start >= base)
+        .map_or(0, |(start, bytes)| start - base + bytes);
+    use std::sync::atomic::Ordering::Relaxed;
+    let seen = SEEN[usize::from(width != 0)].fetch_add(1, Relaxed) + 1;
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_BY_VIEW").is_none_or(|v| v != "0"));
+    if seen.is_power_of_two() {
+        tracing::info!(
+            unordered,
+            address = format_args!("{base:#x}"),
+            width,
+            on,
+            without_elements = SEEN[0].load(Relaxed),
+            with_elements = SEEN[1].load(Relaxed),
+            "placed buffer views whose description has no width (VICTORY_PLACED_BY_VIEW; with elements: made by the view's range): resource {resource:?}, view {:?}",
+            &desc[..10]
+        );
+    }
+    if on { width } else { 0 }
 }
 
 /// Whether a buffer view is brought up to date in the host copy its slot
@@ -7026,6 +7580,9 @@ fn make_twinned(
             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            // A description without a width whose view has elements: the
+            // view's own range is the buffer ([`placed_width`]).
+            let len = if len == 0 { placed_width(view) } else { len };
             // An empty title buffer: nothing to view, and no host copy to
             // look for (#70: such views were in flight at device removals).
             if len == 0 {
@@ -7488,8 +8045,12 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
 
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
-/// view. Writes to it are dropped, reads give zeros.
+/// view. Writes to it are dropped, reads give zeros. (`track_caller`: the
+/// flash watch's [`standins`] notes who asked.)
+#[track_caller]
 fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
+    standins::note(standins::NULL, view, std::panic::Location::caller().line());
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.

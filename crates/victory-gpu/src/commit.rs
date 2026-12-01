@@ -77,15 +77,29 @@ const AGAIN: u64 = 2 << 30;
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 static PRESSED: AtomicBool = AtomicBool::new(false);
 static LOW_NOW: AtomicBool = AtomicBool::new(false);
+/// The last sample: the PC's physical memory free in bytes (`u64::MAX`: none yet).
+static RAM_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Under [`ram_line`] at the last sample, and until [`AGAIN`] above it.
+static RAM_SHORT: AtomicBool = AtomicBool::new(false);
 
-/// The commit left, in bytes, from Windows.
-fn commit_left() -> Option<u64> {
+/// Under this much free physical memory what is kept idle on the PC's
+/// memory follows it, as with commit under [`LOW`] (`VICTORY_SCRATCH_RAM_MB`,
+/// 3072). A PC of 32 GB with a page file as big has some 20 GB of commit
+/// left while the title runs, and none of the commit lines is ever crossed
+/// there; its physical memory is what runs out (99 % in use).
+fn ram_line() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| mib_setting("VICTORY_SCRATCH_RAM_MB", 3 << 30))
+}
+
+/// The commit left and the physical memory free, in bytes, from Windows.
+fn memory_left() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPageFile, m.ullAvailPhys))
 }
 
 /// Whether the valve is engaged after a sample of `left` bytes, it having
@@ -104,11 +118,14 @@ pub(crate) fn sample() {
     if !on() {
         return;
     }
-    let Some(left) = commit_left() else {
+    let Some((left, ram)) = memory_left() else {
         return;
     };
     HEADROOM.store(left, Relaxed);
     LOW_NOW.store(left < low_line(), Relaxed);
+    RAM_LEFT.store(ram, Relaxed);
+    let ram_was = RAM_SHORT.load(Relaxed);
+    RAM_SHORT.store(next_pressed(ram_was, ram, ram_line()), Relaxed);
     let was = PRESSED.load(Relaxed);
     let now = next_pressed(was, left, floor());
     if now != was {
@@ -128,6 +145,17 @@ pub(crate) fn headroom() -> Option<u64> {
 /// Under [`LOW`]: the caches of the card's memory keep less.
 pub(crate) fn low() -> bool {
     on() && LOW_NOW.load(Relaxed)
+}
+
+/// The PC's physical memory free at the last sample, in bytes.
+pub(crate) fn ram_left() -> Option<u64> {
+    let left = RAM_LEFT.load(Relaxed);
+    (left != u64::MAX).then_some(left)
+}
+
+/// Under [`ram_line`] (until [`AGAIN`] above it): little physical memory free.
+pub(crate) fn ram_short() -> bool {
+    on() && RAM_SHORT.load(Relaxed)
 }
 
 /// Under the floor: everything that can be made again goes ([`valve`]).

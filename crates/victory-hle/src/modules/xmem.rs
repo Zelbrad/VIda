@@ -144,7 +144,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut allocate = || unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -159,6 +159,17 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    let mut at = allocate();
+    // At the commit limit: once more after the host let go of what it
+    // keeps idle (`VICTORY_SHED_RETRY=1`, MTrv0's VIctory-AMD-UM 2bfe631),
+    // before the title gets a null.
+    if at.is_null()
+        && kind & MEM_COMMIT != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32)
+        && victory_gpu::shed_idle("title memory", size as u64)
+    {
+        at = allocate();
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -3065,7 +3076,16 @@ fn commit(base: usize, len: usize) -> bool {
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
     }
-    commit_refused(len, "physical pages", std::io::Error::last_os_error());
+    let error = std::io::Error::last_os_error();
+    // (As `XMemVirtualAlloc`: once more after idle memory was let go.)
+    // SAFETY: as above.
+    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32)
+        && victory_gpu::shed_idle("title memory pages", len as u64)
+        && !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+    {
+        return true;
+    }
+    commit_refused(len, "physical pages", error);
     false
 }
 

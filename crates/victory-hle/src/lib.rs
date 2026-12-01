@@ -43,10 +43,12 @@ pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
+pub use victory_gpu::shadow_controls;
 
 pub mod bink;
 pub mod bvh_probe;
 pub mod modules;
+pub mod ram;
 mod registry;
 pub mod runtime;
 

@@ -27,6 +27,9 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# The flash detector (`crate::flash`, `VICTORY_FLASH_WATCH=1`) without the
+# rest of `diagnostics`.
+flashwatch = []
 
 [lints]
 workspace = true

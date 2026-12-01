@@ -17,6 +17,7 @@
 //!
 //! Hidden, a frame costs a look at two flags.
 
+pub(crate) mod classic;
 pub mod feed;
 pub mod input;
 pub(crate) mod paint;
@@ -31,6 +32,19 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_OVERLAY").is_none_or(|v| v != "0"))
+}
+
+/// Whether F1 opens the menu (`VICTORY_MENU`, on unless `0`: a play build
+/// without it; the F3 panel stays).
+pub(crate) fn menu_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MENU").is_none_or(|v| v != "0"))
+}
+
+/// Whether F4 marks a moment in the log (`VICTORY_MARK_KEY`, on unless `0`).
+pub(crate) fn mark_key() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MARK_KEY").is_none_or(|v| v != "0"))
 }
 
 /// Whether a card says what the start is doing, from the first present

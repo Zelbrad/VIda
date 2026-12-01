@@ -966,7 +966,7 @@ fn view_heap_at() -> Option<usize> {
 }
 
 /// As [`with_view_heap`], with the title's heap too.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "flashwatch")))]
 pub(crate) fn with_view_heap_of<T>(f: impl FnOnce(&Heap, &host::HostHeap) -> T) -> Option<T> {
     let heaps = SHADER_HEAPS.try_read().ok()?;
     let (title, host) = heaps

@@ -40,10 +40,14 @@ pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
 pub mod title_quality;
+pub mod vi_patch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod stacks;
+#[cfg(windows)]
+pub mod mixer_watch;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]

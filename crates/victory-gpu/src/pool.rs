@@ -148,6 +148,26 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     }
 }
 
+/// Lets go of every empty block now, of textures and of staging, whatever
+/// the rules keep (`crate::host::shed_idle`: an allocation was refused;
+/// MTrv0's VIctory-AMD-UM 2bfe631). The bytes of them. A pool held by
+/// another thread is left.
+pub(crate) fn shed() -> u64 {
+    let tick = now();
+    let mut freed = 0;
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        let before = pool.empty_blocks();
+        pool.reclaim(tick, 0, true);
+        freed += before.saturating_sub(pool.empty_blocks()) as u64 * pool.size;
+    }
+    if let Ok(mut pool) = STAGING.try_lock() {
+        let before = pool.empty_blocks();
+        pool.reclaim(tick, 0, true);
+        freed += before.saturating_sub(pool.empty_blocks()) as u64 * pool.size;
+    }
+    freed
+}
+
 /// Empty blocks kept by the room under the policy's line ([`crate::vram`]):
 /// half of what lies between that line (`percent` of the budget the system
 /// gives now) and what is in use without the `empty` blocks themselves, at

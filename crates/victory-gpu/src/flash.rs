@@ -67,6 +67,17 @@ use crate::host::{HostList, ReadBack, host, transition};
 use crate::pipeline::host::HostPipeline;
 use crate::shadow::Shadow;
 
+/// The A/B switches' state for a flagged frame (`crate::ab`, a diagnostics
+/// build's); none in a `flashwatch` build.
+#[cfg(feature = "diagnostics")]
+fn ab_label() -> String {
+    crate::ab::label(crate::ab::bits())
+}
+#[cfg(not(feature = "diagnostics"))]
+fn ab_label() -> String {
+    format!("occlusion fallback {}", if crate::live::OCCLUSION_FAR.get() { "ON" } else { "off" })
+}
+
 /// Whether the detector is on (`VICTORY_FLASH_WATCH=1`).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -186,6 +197,9 @@ fn copy_text(bits: u8) -> String {
     if parts.is_empty() { "plain".into() } else { parts.join(", ") }
 }
 
+/// [`FrameAgg::cpu`] over the run.
+static CPU_TOTALS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 struct Exec {
     pipeline: usize,
     kind: u32,
@@ -194,6 +208,12 @@ struct Exec {
     copy: u64,
     bits: u8,
     place: Place,
+    /// For arguments read in place: the first record's words as the title's
+    /// memory held them when the execution was recorded (our submission's
+    /// preparation), to set beside what the card read when it ran: the CPU
+    /// writing them after (an args snapshot would hold) or shaders writing
+    /// them before the run (it would not). Added 2026-11-30.
+    cpu: Option<[u32; 3]>,
 }
 
 #[derive(Default)]
@@ -274,7 +294,12 @@ pub(crate) fn executed(
         }
         bits
     };
-    let exec = Exec { pipeline, kind, stride, arguments, copy: args.id(), bits, place: Place::Unread };
+    // SAFETY: an in-place copy is the title's own memory, mapped for the run
+    // and readable at its address (as `HostList::fill_scratch` reads it);
+    // 12 bytes of a record the clamp reads whole, 4-byte aligned.
+    let cpu = (args.in_place() && arguments % 4 == 0 && arguments != 0)
+        .then(|| unsafe { std::ptr::read_volatile(arguments as *const [u32; 3]) });
+    let exec = Exec { pipeline, kind, stride, arguments, copy: args.id(), bits, place: Place::Unread, cpu };
     note(list, exec, max, (scratch, at), batched);
 }
 
@@ -488,6 +513,26 @@ fn finish(inner: Inner, notes: Option<[u32; 5]>, id: usize) {
             };
             let w: u64 = records.iter().map(|r| work(e.kind, *r)).sum();
             let first = records.first().copied().unwrap_or_default();
+            // The first record at record time against what the card read
+            // ([`Exec::cpu`]): the same, work then and none read (the CPU
+            // wrote it after), none then and work read (shaders wrote it
+            // before the run), other words.
+            if let Some(cpu) = e.cpu {
+                let (then, ran) = (work(e.kind, cpu), work(e.kind, first));
+                let which = if cpu == first {
+                    1
+                } else if then > 0 && ran == 0 {
+                    2
+                } else if then == 0 && ran > 0 {
+                    3
+                } else {
+                    4
+                };
+                f.cpu[0] += 1;
+                f.cpu[which] += 1;
+                CPU_TOTALS[0].fetch_add(1, Relaxed);
+                CPU_TOTALS[which].fetch_add(1, Relaxed);
+            }
             let total = &mut f.totals[usize::from(e.kind > 1) + usize::from(e.kind > 2)];
             *total += w;
             let pipe = f.pipes.entry(e.pipeline).or_default();
@@ -544,6 +589,10 @@ struct FrameAgg {
     lost: u32,
     /// Executions whose records were not read.
     unread: u32,
+    /// In-place records looked at at record time ([`Exec::cpu`]): of them
+    /// the same when run, work then and none run, none then and work run,
+    /// other words.
+    cpu: [u32; 5],
     /// Vertex instances of draws, groups of dispatches, groups of mesh
     /// dispatches.
     totals: [u64; 3],
@@ -702,11 +751,18 @@ pub(crate) fn presented() {
     if now >= LAST.load(Relaxed) + 600 {
         LAST.store(now, Relaxed);
         tracing::info!(
-            "flash watch: {} frames looked at, {} flagged ({} with vegetation), {} not complete in time",
+            "flash watch: {} frames looked at, {} flagged ({} with vegetation), {} not complete in time; in-place argument \
+             records, recorded against run since the start: {} looked at, {} the same, {} work then and none run (rewritten \
+             by the CPU after), {} none then and work run (written by shaders before the run), {} other words",
             COUNTS[0].load(Relaxed),
             COUNTS[1].load(Relaxed),
             COUNTS[2].load(Relaxed),
-            COUNTS[3].load(Relaxed)
+            COUNTS[3].load(Relaxed),
+            CPU_TOTALS[0].load(Relaxed),
+            CPU_TOTALS[1].load(Relaxed),
+            CPU_TOTALS[2].load(Relaxed),
+            CPU_TOTALS[3].load(Relaxed),
+            CPU_TOTALS[4].load(Relaxed),
         );
     }
 }
@@ -798,10 +854,37 @@ fn look(frames: &BTreeMap<u64, FrameAgg>, f: u64) {
                 "flash watch: VEGETATION LOST in frame {f} (at {:.2} s), event {}, A/B {}: {veg} vegetation pipelines of {}",
                 n.ms as f64 / 1e3,
                 TOLD_VEGETATION.load(Relaxed),
-                crate::ab::label(crate::ab::bits()),
+                ab_label(),
                 found.len(),
             );
             by_list(frames, f, &found);
+            // The CPU occlusion image's views that were null (or got the far
+            // stand-in) by the frame they were written in: the title writes
+            // its descriptors a frame or so before our recording.
+            let occ: Vec<String> =
+                (f.saturating_sub(3)..=f + 1).map(|k| format!("f{k} {}", crate::descriptor::host::occlusion_nulls_in(k))).collect();
+            tracing::warn!(
+                "flash watch:   occlusion image views left without their texture, by frame written: {} (since the start: {} \
+                 given the far stand-in, {} null)",
+                occ.join(", "),
+                crate::descriptor::host::OCCLUSION_NULLS[0].load(Relaxed),
+                crate::descriptor::host::OCCLUSION_NULLS[1].load(Relaxed),
+            );
+            // Every input that stood in around the lost frame (level 4: the
+            // far-tree impostors still lost with the occlusion image's
+            // fallback on).
+            for line in crate::descriptor::host::standins::around(f) {
+                tracing::warn!("flash watch:   {line}");
+            }
+            let c = |k: u64| frames[&k].cpu;
+            let (b, n, a) = (c(f - 1), c(f), c(f + 1));
+            tracing::warn!(
+                "flash watch:   in-place argument records, as the title's memory held them when recorded against what the card \
+                 read when it ran (before / lost / after): looked at {} / {} / {}; the same {} / {} / {}; work then, none run \
+                 (the CPU rewrote them after: a snapshot at submission holds) {} / {} / {}; none then, work run (shaders wrote \
+                 them in between: a snapshot would not hold) {} / {} / {}; other words {} / {} / {}",
+                b[0], n[0], a[0], b[1], n[1], a[1], b[2], n[2], a[2], b[3], n[3], a[3], b[4], n[4], a[4],
+            );
         }
     } else if TOLD.fetch_add(1, Relaxed) >= 200 {
         return;
@@ -989,7 +1072,7 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, 36) };
         let id = 0xf1a5_0000_0000;
         let (pipe, mesh) = (0xf1a5_0001usize, 0xf1a5_0002usize);
-        let exec = |pipeline, kind, arguments| Exec { pipeline, kind, stride: 12, arguments, copy: id, bits: 0, place: Place::Unread };
+        let exec = |pipeline, kind, arguments| Exec { pipeline, kind, stride: 12, arguments, copy: id, bits: 0, place: Place::Unread, cpu: None };
         let (mut table, scratch) = crate::indirect::open_batch(&list, (id, &src), &[]).expect("a batch");
         let a = table.place(id, 0, 2).expect("room");
         let b = table.place(id, 12, 2).expect("room");

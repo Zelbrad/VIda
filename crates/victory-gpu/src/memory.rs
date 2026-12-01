@@ -106,6 +106,32 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+/// [`FAULTS`] and [`FAULTS_ALL`], or `VICTORY_BVH_FAULTS_FRAME` and
+/// `VICTORY_BVH_FAULTS_ALL` (0: no bound for the run). With the run's 2,048
+/// taken (some 20 s into play, play of 2026-11-29 with the builder) the pages
+/// of structures streamed in after that were never made: 200-2,400 pages a
+/// frame read zeros from then on, every ray through them a wrong walk
+/// (shadows and shade outdoors where there should be none, and flicker).
+fn fault_bounds() -> (usize, usize) {
+    static BOUNDS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *BOUNDS.get_or_init(|| {
+        let number = |name: &str, default: usize| {
+            std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default)
+        };
+        let frame = number("VICTORY_BVH_FAULTS_FRAME", FAULTS).max(1);
+        let all = match number("VICTORY_BVH_FAULTS_ALL", FAULTS_ALL) {
+            0 => usize::MAX,
+            n => n,
+        };
+        tracing::info!(
+            frame,
+            all,
+            "title memory by address: pages made from shaders' faults, a frame and in all (VICTORY_BVH_FAULTS_FRAME, VICTORY_BVH_FAULTS_ALL)"
+        );
+        (frame, all)
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -679,8 +705,9 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
+        let (frame_bound, all_bound) = fault_bounds();
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made < frame_bound && self.faulted < all_bound && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);

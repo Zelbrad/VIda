@@ -205,7 +205,7 @@ impl Shader {
     }
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "flashwatch")))]
 impl Shader {
     /// The program's name in its container (`CS_Name_1234abcd_Wrapped`
     /// without the hash and the end), or `unnamed` (as the replayer's
@@ -216,7 +216,7 @@ impl Shader {
 }
 
 /// [`Shader::program_name`] of `container`.
-#[cfg(any(test, all(windows, feature = "diagnostics")))]
+#[cfg(any(test, all(windows, any(feature = "diagnostics", feature = "flashwatch"))))]
 fn program_name(container: &[u8]) -> String {
     for run in container.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
         if run.len() > 8 && run.ends_with(b"_Wrapped") {
@@ -498,6 +498,7 @@ pub(crate) fn bound(this: This) {
     if p.bound.load(std::sync::atomic::Ordering::Relaxed) || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    crate::marker::FIRST_BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
@@ -505,14 +506,49 @@ pub(crate) fn bound(this: This) {
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
-/// not translate, the host refuses it, or it is still being made (its first
-/// use starts that, see [`make`]).
+/// not translate, the host refuses it, it is still being made (its first
+/// use starts that, see [`make`]), or it is left out ([`left_out`]).
 #[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    // (`VICTORY_RUN_LEFT_OUT`, live: they run all the same.)
+    if left_out(p) && !crate::live::RUN_LEFT_OUT.get() {
+        return None;
+    }
+    make::ready(&p.host)
+}
+
+/// Shader hashes whose draws and dispatches are left out in every build
+/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`, as foxhound's launcher sets it:
+/// `02384a60fda6f2d0` the decal heap's defragmentation, 5.6 ms of a 4070 SUPER
+/// a frame there, and `731a39171b568298` the heat haze / in-scattering pass,
+/// which smears blocks of pixels; `VICTORY_SKIP_PIPELINES` does the same in
+/// diagnostics builds only). Unset: nothing is left out.
+#[cfg(windows)]
+fn leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let hashes: Vec<String> = std::env::var("VICTORY_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        if !hashes.is_empty() {
+            tracing::info!(?hashes, "VICTORY_LEAVE_OUT: draws and dispatches of these shaders are left out");
+        }
+        hashes
+    })
+}
+
+/// Whether `p` uses a shader named in [`leave_out`].
+#[cfg(windows)]
+fn left_out(p: &Pipeline) -> bool {
+    let hashes = leave_out();
+    !hashes.is_empty() && p.shaders.iter().any(|s| hashes.contains(&s.hash))
 }
 
 /// Host pipelines queued and not made yet.

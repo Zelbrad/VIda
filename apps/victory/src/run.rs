@@ -78,8 +78,12 @@ fn use_fsr(
         );
     }
     // SAFETY: Windows supports setting the environment across threads.
-    // No title code has run or queried DXGI yet.
-    unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+    // No title code has run or queried DXGI yet. Keep any requested
+    // VICTORY_OUTPUT (e.g. 3440x1440 ultrawide) instead of forcing 4K.
+    let display_mode = victory_loader::resolution::asked_output()
+        .map(|(w, h)| format!("{w}x{h}"))
+        .unwrap_or_else(|| "3840x2160".to_owned());
+    unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", display_mode) };
     cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))
 }
 
@@ -353,6 +357,32 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::title_quality::apply_asked(image.base(), size) };
     }
+    // VI-Patch's no lens flare and no vignette when aiming or moving fast
+    // (VICTORY_NO_LENS_FLARE, VICTORY_NO_AIM_VIGNETTE; each off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // The menu's shadow numbers (VICTORY_SHADOW_CONTROL=1), read each frame.
+        let shadows = victory_hle::shadow_controls();
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // shadow numbers are statics.
+        unsafe { victory_loader::vi_patch::apply_asked(image.base(), size, shadows) };
+    }
+    // The title's code and data and ours kept in RAM (VICTORY_KEEP_AUDIO_IN_RAM=1:
+    // its audio mixer stopped for seconds on page faults when Windows paged).
+    #[cfg(windows)]
+    if execute && victory_hle::ram::asked() {
+        victory_hle::ram::keep_image(image.base(), "the title's image");
+        // SAFETY: plain query: our own exe's module handle (its base).
+        let ours = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
+        victory_hle::ram::keep_image(ours as usize, "our exe's image");
+    }
+    // Where the title's audio mixer is when it runs late (VICTORY_MIXER_WATCH=1).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        victory_loader::mixer_watch::start(victory_hle::modules::dsp::mixer_last, (image.base(), size));
+    }
     // The overlay's menu may change those levels the title's own way
     // (VICTORY_TITLE_SETTINGS_EDIT, on unless 0): its settings update
     // calls ours first, on its thread.
@@ -375,13 +405,30 @@ pub fn run(
         // hook is a function of ours of that signature that does not unwind.
         unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
     }
-    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // Game speed below 15 fps (VICTORY_SIM_STEP_MAX_MS, off without it): the
+    // simulation's longest step, 66.7 ms in the title, so that slow frames
+    // do not slow the game down.
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_step_max_ms() {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        let done = unsafe { victory_loader::frame_rate::apply_step_max(image.base(), size, ms) };
+        println!("game speed: longest simulation step {ms} ms: {done:?}");
+    }
+    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
+    // VICTORY_UPSCALER; each off without it). With VICTORY_FSR_4K set, still
+    // apply VICTORY_OUTPUT (e.g. 3440x1440 ultrawide) while keeping the FSR
+    // preset's upscaler and render scale intact.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        if fsr.is_some() {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { victory_loader::resolution::apply_output(image.base(), size) };
+        } else {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

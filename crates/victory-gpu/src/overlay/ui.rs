@@ -900,8 +900,13 @@ fn graph(ui: &mut egui::Ui, stats: &Stats, height: f32, guides: bool) {
     }
 }
 
-/// The compact HUD in the upper left corner (matching the Night minimap glass).
+/// The compact HUD in the upper left corner (matching the Night minimap glass);
+/// unless `VICTORY_PANEL_STYLE=revictory`, the MTrav0 build's box in its place
+/// ([`super::classic`]).
 pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
+    if super::classic::on() {
+        return super::classic::hud(ctx, stats);
+    }
     egui::Area::new(egui::Id::new("victory hud"))
         .anchor(Align2::LEFT_TOP, vec2(16.0, 16.0))
         .interactable(false)
@@ -1344,6 +1349,10 @@ fn lighting_tab(ui: &mut egui::Ui, state: &mut MenuState, ambient_on: bool, body
                 "VICTORY_REFLECT_SKYLIT",
             ] {
                 entry_row_by_name(ui, state, name, &mut inspector);
+            }
+            section_heading(ui, "SUN SHADOWS");
+            for e in crate::live::entries().iter().filter(|e| e.group == "Shadows") {
+                entry_row(ui, state, e, &mut inspector);
             }
             inspector
         },

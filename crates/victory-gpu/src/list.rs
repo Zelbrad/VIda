@@ -2268,7 +2268,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             )
         });
     }
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(all(windows, any(feature = "diagnostics", feature = "flashwatch")))]
     if crate::flash::on() {
         crate::flash::waited(wait.met());
     }
