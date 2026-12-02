@@ -19,6 +19,11 @@ natively on Windows, from files you supply yourself.
 The full ReVIctory documentation is in [README.md](README.md). This page covers only
 what VIda adds and how to play the release.
 
+## What's new in v1.1.1 (2026-12-02)
+
+The launcher finds your screen's resolution by itself. v1.1's launcher started at
+3440x1440 (ultrawide) unless edited, which looked stretched tall on 16:9 screens.
+
 ## What's new in v1.1 (2026-12-02)
 
 **Interiors lit without ray tracing**, with the lighting of
@@ -63,10 +68,13 @@ Every switch named above can be changed or turned off in `Play-VIda.cmd`.
 
 1. Download `VIda-<version>.zip` from [Releases](../../releases) and unpack it into a folder
    of its own, ideally on a fast SSD.
-2. Open `Play-VIda.cmd` in a text editor and edit the two lines marked `EDIT`:
-   - `game=`: the full path of your `game_scarlett_master.exe`.
-   - `VICTORY_OUTPUT=`: your screen size, one of `1920x1080`, `2560x1440`, `3840x2160`,
-     `2560x1080`, `3440x1440`, `3840x1080` or `5120x1440`.
+2. Open `Play-VIda.cmd` in a text editor and edit the line marked `EDIT`:
+   `game=`, the full path of your `game_scarlett_master.exe`.
+
+   The picture size follows your screen by itself (`VICTORY_OUTPUT=auto`): 16:9, 21:9
+   ultrawide or 32:9. To choose one yourself, put `1920x1080`, `2560x1440`, `3840x2160`,
+   `2560x1080`, `3440x1440`, `3840x1080` or `5120x1440` in place of `auto`. A size of
+   another shape than your screen's looks squeezed.
 3. Double-click `Play-VIda.cmd`.
    - The first start translates every shader into `cache` (a few minutes).
    - Each start then makes ahead the pipelines earlier runs used, then plays.
