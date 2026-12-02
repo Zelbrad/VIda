@@ -19,6 +19,22 @@ natively on Windows, from files you supply yourself.
 The full ReVIctory documentation is in [README.md](README.md). This page covers only
 what VIda adds and how to play the release.
 
+## What's new in v1.1 (2026-12-02)
+
+**Interiors lit without ray tracing**, with the lighting of
+[Flamingo Drive](https://github.com/BackseatDrivers-Unbound/VIctory-Flamingo-Drive)
+(its "fallback lighting V4", ported whole):
+
+- Wood floors reflect the room instead of a white shimmer of the sky.
+- Beds and pillows no longer glow chrome-white by day or blue-white at night.
+- Rooms get an estimate of their indirect light, and it settles over two seconds
+  instead of jumping as the camera turns.
+- The air indoors is held to the light around it, with soft contact shade
+  (arms, folds, pillows).
+
+Known issues in v1.1: white smoke, a grey haze on some dark glass doors, and windows
+seen from inside that can look purple or flicker.
+
 ## What is different from ReVIctory
 
 | Problem | Fix in VIda |
@@ -31,6 +47,7 @@ what VIda adds and how to play the release.
 | Sound chopping | The game's sound memory is kept in RAM and its audio mixer may use any core. |
 | Stutter | The game is told it runs at 30 (its console rate) while frames are paced at 60 with frame generation. Fewer full GPU waits between indirect draws (`VICTORY_BATCH_TRUST`, `VICTORY_BATCH_EXACT`). |
 | Picture | Ultrawide output, no vignette or aim vignette, no dark screen edges, sun shadows reach 1.2x. Lens flare and depth of field are kept. |
+| Interiors without ray tracing: white floor shimmer, glowing beds, dark gloom | Flamingo Drive's fallback lighting V4 (`VICTORY_LIGHT_FALLBACK=4`, `crates/victory-gpu/src/fallback.rs`). Reflections and the screen probes' rays that find nothing are held to the light around them instead of the sky's. `VICTORY_LIGHT_FALLBACK=0` with `VICTORY_AMBIENT=1.0` gives v1.0's lighting. |
 | Background test tools | The release exe is built without the flash watch. The launcher turns off the F1 menu and the F4 marker, and logs warnings only. |
 
 Every switch named above can be changed or turned off in `Play-VIda.cmd`.
@@ -77,6 +94,7 @@ VIda is other people's work with some fixes on top. The git history is kept.
 - **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** by ReTerryDavis: the base of this tree. See its [credits](README.md#credits).
 - **[MTrv0/VIctory-AMD-UM](https://github.com/MTrv0/VIctory-AMD-UM)**: the root-view reach fix (car panels), the memory saver, and buffer views sized by their view.
 - **[eikkapine/victory-amd](https://github.com/eikkapine/victory-amd)**, from [crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN): indirect batches kept open (trust/exact) and smaller scratch chunks.
+- **[BackseatDrivers-Unbound/VIctory-Flamingo-Drive](https://github.com/BackseatDrivers-Unbound/VIctory-Flamingo-Drive)** (GPL-3.0): the fallback lighting without ray tracing (V4), and through it the work of beloooo (VIctory-Belobug-AMD), Proudnoob4 and 1mosce (VIctory-NVIDIA) it builds on.
 - The PS5 **VI-Patch** set: the ideas behind the vignette and dark-edge removals.
 - **AMD [FidelityFX SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)**: the FSR DLLs, MIT licence (`bin\fidelityfx-2.4.0\LICENSE.txt`).
 

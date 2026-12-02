@@ -25,6 +25,10 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// The fallback lighting's hooks (`crate::fallback`, from Flamingo Drive).
+#[cfg(windows)]
+mod fallback_hooks;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -2686,7 +2690,7 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
-            if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
+            if stage.shader.ambient.is_some() || stage.shader.fallback.is_some() || stage.shader.probe.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
@@ -4259,6 +4263,13 @@ impl State {
             }
             return;
         }
+        // The fallback lighting's clamp of the screen probes' misses: their
+        // buffer kept after the binding, which is then made again.
+        let held = self.fb_probe_before(list, p);
+        if held.is_some() && !self.bind(list, p, true) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(watched) = Self::watching(p) {
             self.watch_bound(list, p, true, false, watched);
@@ -4313,7 +4324,11 @@ impl State {
             self.keep_pyramid(list);
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+        if let Some(held) = &held {
+            self.fb_tint_after(list, held);
+        } else if fallback_hooks::fallback_on() {
+            self.fb_after(list, p);
+        } else if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
         {
@@ -6333,6 +6348,14 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // The fallback lighting's clamp of the screen probes' misses, whose
+        // program runs indirectly here: their buffer kept after the binding,
+        // which is then made again (`fallback_hooks`).
+        let held = if kind == DISPATCH { self.fb_probe_before(list, p) } else { None };
+        if held.is_some() && !self.bind(list, p, true) {
+            why("not bound again after the probes' clamp kept their buffer");
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -6374,8 +6397,13 @@ impl State {
         }
         if kind == DISPATCH {
             self.buffers_written();
-            // The reflections' resolve runs indirectly (`crate::ambient`).
-            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            // The reflections' resolve runs indirectly (`crate::ambient`), and
+            // so does the miss program the fallback lighting follows.
+            if let Some(held) = &held {
+                self.fb_tint_after(list, held);
+            } else if fallback_hooks::fallback_on() {
+                self.fb_after(list, p);
+            } else if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on()
                 && self.ambient(list, p, role)
             {

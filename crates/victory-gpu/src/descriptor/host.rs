@@ -1330,6 +1330,15 @@ static NEUTRAL_BY: [[std::sync::atomic::AtomicU64; 2]; 5] = [const { [const { st
 /// in the queue again ([`HostHeap::texture_slots_flip`]).
 static FLIP_AWAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The census of the slots that show the gray stand-in (why they wait, the eight longest, the eight
+/// black longest), every 5 s: in diagnostics and flash-watch builds, and in others with
+/// `VICTORY_GRAY_CENSUS=1` (a look over the heap's slots: some cost).
+fn gray_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(any(feature = "diagnostics", feature = "flashwatch"))
+        || *ON.get_or_init(|| std::env::var_os("VICTORY_GRAY_CENSUS").is_some_and(|v| v == "1"))
+}
+
 /// Whether `shown`, what a slot was made from, is a view of a texture.
 fn texture_shown(shown: u64) -> bool {
     shown != 0 && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|view| is_texture_view(&view))
@@ -1675,8 +1684,8 @@ pub(crate) fn neutral_line() -> String {
         by[4][0],
         by[4][1],
     );
-    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
-    if let Some([other, unmapped, partly, queued, flip, tabled, stuck]) =
+    if gray_census()
+        && let Some([other, unmapped, partly, queued, flip, tabled, stuck]) =
         super::with_view_heap_of(|title, host| host.neutral_waits(|index| title.handle(index)))
     {
         tracing::info!(
@@ -1687,12 +1696,10 @@ pub(crate) fn neutral_line() -> String {
             FLIP_AWAY.load(Relaxed)
         );
     }
-    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
-    for slot in super::with_view_heap_of(|title, host| host.neutral_longest(8, crate::host::now_ms(), |index| title.handle(index))).unwrap_or_default() {
+    for slot in gray_census().then(|| super::with_view_heap_of(|title, host| host.neutral_longest(8, crate::host::now_ms(), |index| title.handle(index)))).flatten().unwrap_or_default() {
         tracing::info!("a slot gray for long: {slot}");
     }
-    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
-    for slot in super::with_view_heap_of(|title, host| host.null_longest(8, crate::host::now_ms(), |index| title.handle(index))).unwrap_or_default() {
+    for slot in gray_census().then(|| super::with_view_heap_of(|title, host| host.null_longest(8, crate::host::now_ms(), |index| title.handle(index)))).flatten().unwrap_or_default() {
         tracing::info!("a slot black for long (null, memory away): {slot}");
     }
     format!(
@@ -4817,7 +4824,6 @@ impl HostHeap {
     /// textures picked by index; mapped, and it is in no queue and no flip is
     /// on its way (a table's slot waits for its draw; another would stay
     /// gray). `handle`: where the title's record of a slot lies.
-    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
     pub(crate) fn neutral_waits(&self, handle: impl Fn(u32) -> Option<u64>) -> [u64; 7] {
         let own = std::ptr::from_ref(self) as usize;
         let slots: Vec<u32> = {
@@ -4862,7 +4868,6 @@ impl HostHeap {
     /// most `most` of those at it for five seconds or more: what each is and
     /// what the queue has of it. (After [`HostHeap::neutral_census`], which
     /// forgets those that show something else by now.)
-    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
     pub(crate) fn neutral_longest(&self, most: usize, now: u64, handle: impl Fn(u32) -> Option<u64>) -> Vec<String> {
         let own = std::ptr::from_ref(self) as usize;
         let mut slots: Vec<(u64, u32, bool)> = {
@@ -4930,7 +4935,6 @@ impl HostHeap {
             .collect()
     }
 
-    #[cfg(any(feature = "diagnostics", feature = "flashwatch"))]
     pub(crate) fn null_longest(&self, most: usize, now: u64, handle: impl Fn(u32) -> Option<u64>) -> Vec<String> {
         // The queue's slots that wait for their memory (a look found it
         // away) and show nothing: a null view, black with alpha 0 (cars
