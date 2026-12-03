@@ -49,6 +49,8 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+pub mod dlss;
+#[cfg(windows)]
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
@@ -87,6 +89,8 @@ pub mod overlay;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
+#[cfg(windows)]
+mod card_pool;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -139,6 +143,8 @@ mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod watchdraw;
 #[cfg(windows)]
+pub mod recomp_mem;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
@@ -179,12 +185,14 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 #[cfg(windows)]
 pub use soft::{
     Coming, SoftHooks, soft_counts, soft_pages_level, soft_told, title_memory_asking, title_memory_coming, title_memory_leaving, title_memory_soft,
-    title_memory_soft_mapped, title_memory_soft_shown, title_memory_there, title_memory_unchanged, use_soft_pages,
+    title_memory_soft_mapped, title_memory_soft_shown, title_memory_there, title_memory_unchanged, use_soft_pages, use_soft_pages_batch,
 };
 /// DirectStorage's bytes are at an address the title sees them at (counts,
 /// diagnostics builds: `late`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use late::landed as title_memory_landed;
+#[cfg(windows)]
+pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 #[cfg(windows)]
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]

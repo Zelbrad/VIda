@@ -48,6 +48,15 @@ second, set on a dark background for GitHub's light theme. They are shown
 at the top of the READMEs, by this fork's owner's decision (2026-12-01),
 and are listed by exact path in `xtask/src/policy.rs`.
 
+`bin/streamline/` (eleven DLLs): NVIDIA's signed Streamline SDK 2.14.1 and
+NGX DLSS redistributables (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`,
+`sl.dlss_d.dll`, `sl.dlss_g.dll`, `sl.nis.dll`, `sl.pcl.dll`, `sl.reflex.dll`,
+`nvngx_dlss.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`). They are not from
+the game. They ship by this fork's owner's decision (2026-12-02) so that
+`-Dlss` and `-DlssFrameGen` work on NVIDIA RTX GPUs without a separate SDK
+download, and are listed by exact path in `xtask/src/policy.rs`. The
+repository's licence does not cover them.
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the

@@ -63,6 +63,8 @@ pub(crate) fn streaming_1155() -> bool {
 }
 
 static HOOKS: OnceLock<SoftHooks> = OnceLock::new();
+/// Optional multi-page batched `read_write(at, host, len, write) -> bytes_done`.
+static BATCH_RW: OnceLock<fn(usize, *mut u8, usize, bool) -> usize> = OnceLock::new();
 /// Whether a page was ever shown by the table: the hot paths' way out.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -71,6 +73,12 @@ pub fn use_soft_pages(hooks: SoftHooks) {
     let _ = HOOKS.set(hooks);
     // Faults on such pages come to the guards' handler first.
     crate::watch::install();
+}
+
+/// Installs an optional multi-page batched `read_write` hook that processes a
+/// contiguous run of soft pages under one table lock.
+pub fn use_soft_pages_batch(read_write_run: fn(usize, *mut u8, usize, bool) -> usize) {
+    let _ = BATCH_RW.set(read_write_run);
 }
 
 /// Bits per 64 KiB page, in pieces of 4 GiB made when first needed and
@@ -953,11 +961,45 @@ pub(crate) fn stamp_of(page: usize) -> Option<u64> {
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
+    if bits_first() && (STAMPED.word(page / 64) & (1u64 << (page % 64))) == 0 {
+        return None;
+    }
     STAMPS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&page)
         .copied()
+}
+
+/// Checks whether every stamped soft-table page in `[first, last)` satisfies
+/// `f(page, stamp)`. Uses the lock-free `STAMPED` bitmap to skip untouched
+/// words without acquiring `STAMPS.read()`.
+pub(crate) fn stamps_each(first: usize, last: usize, mut f: impl FnMut(usize, u64) -> bool) -> bool {
+    if first >= last || !ANY.load(Ordering::Acquire) {
+        return true;
+    }
+    if bits_first() {
+        let mut any_stamped = false;
+        for word in first / 64..last.div_ceil(64) {
+            let low = first.saturating_sub(word * 64).min(64);
+            let high = last.saturating_sub(word * 64).min(64);
+            let mask = if low >= high { 0 } else { (u64::MAX >> (64 - (high - low))) << low };
+            if STAMPED.word(word) & mask != 0 {
+                any_stamped = true;
+                break;
+            }
+        }
+        if !any_stamped {
+            return true;
+        }
+    }
+    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    for (&page, &stamp) in stamps.range(first..last) {
+        if !f(page, stamp) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The other views of the table's pages in `[start, end)` are made read-only
@@ -1066,16 +1108,37 @@ fn look_again() {
     if waiting.is_empty() {
         return;
     }
+    let active: Vec<usize> = waiting
+        .iter()
+        .map(|w| w.0)
+        .filter(|&page| SOFT.get(page))
+        .collect();
+    if active.is_empty() {
+        settle(&waiting, |_| false);
+        return;
+    }
+    let ranges: Vec<(usize, usize)> = active
+        .iter()
+        .map(|&page| (page * PAGE, (page + 1) * PAGE))
+        .collect();
+    let answered = crate::watch::guard_soft_aliases_ranges(&ranges);
     let (mut done, mut guarded_by_another, mut still) = (Vec::new(), Vec::new(), Vec::new());
-    for &(page, _) in waiting.iter().filter(|w| SOFT.get(w.0)) {
+    let mut ai = 0usize;
+    for &page in &active {
         let at = page * PAGE;
-        let answered = crate::watch::guard_soft_aliases(at, at + PAGE);
-        if answered.is_empty() {
+        while ai < answered.len() && answered[ai].0 < at {
+            ai += 1;
+        }
+        let start_ai = ai;
+        while ai < answered.len() && answered[ai].0 == at {
+            ai += 1;
+        }
+        if start_ai == ai {
             guarded_by_another.push(page);
             continue;
         }
         done.push(page);
-        if answered.iter().any(|a| !a.2) {
+        if answered[start_ai..ai].iter().any(|a| !a.2) {
             still.push(page);
         }
     }
@@ -1189,14 +1252,43 @@ pub(crate) fn through(
     let mut ok = true;
     // A run of pages not the table's, copied in one go.
     let mut run: Option<usize> = None;
+    let batch_rw = BATCH_RW.get().copied();
     let mut piece = at;
     while piece < end {
         let next = ((piece / PAGE + 1) * PAGE).min(end);
-        let host_at = host.wrapping_add(piece - at);
         if SOFT.get(piece / PAGE) {
             if let Some(from) = run.take() {
                 ok &= plain(from, host.wrapping_add(from - at), piece - from);
             }
+            if let Some(batch_rw) = batch_rw {
+                let mut soft_end = next;
+                while soft_end < end && SOFT.get(soft_end / PAGE) {
+                    soft_end = ((soft_end / PAGE + 1) * PAGE).min(end);
+                }
+                let mut pos = piece;
+                let mut pages = 0u64;
+                while pos < soft_end {
+                    let done = batch_rw(pos, host.wrapping_add(pos - at), soft_end - pos, write);
+                    if done > 0 {
+                        pages += ((pos + done - 1) / PAGE - pos / PAGE + 1) as u64;
+                        if write {
+                            bytes_changed(pos, done);
+                        }
+                        pos += done;
+                    }
+                    if pos < soft_end {
+                        // Not the table's any more (unmapped meanwhile): fall back for this page.
+                        let next_p = ((pos / PAGE + 1) * PAGE).min(soft_end);
+                        ok &= plain(pos, host.wrapping_add(pos - at), next_p - pos);
+                        pages += 1;
+                        pos = next_p;
+                    }
+                }
+                COUNTS[usize::from(write)].fetch_add(pages, Ordering::Relaxed);
+                piece = soft_end;
+                continue;
+            }
+            let host_at = host.wrapping_add(piece - at);
             let done = (hooks.read_write)(piece, host_at, next - piece, write);
             if !done {
                 // Not the table's any more (unmapped meanwhile): as a page

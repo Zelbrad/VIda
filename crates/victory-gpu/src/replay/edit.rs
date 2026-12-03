@@ -959,13 +959,15 @@ pub const REFLECT_SKIES: u32 = u32::MAX - 6;
 
 /// What the stand-in for the indirect light (`crate::ambient`) bound in a
 /// recorded frame, where it ran after the diffuse light's resolve: its
-/// cells, points and the probe's sums, and the picture's size.
+/// cells, points and the probe's sums, the picture's size and camera
+/// `[near, tan_y]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ambient {
     pub cells: u32,
     pub points: u32,
     pub stats: u32,
     pub size: [u32; 2],
+    pub camera: [f32; 2],
 }
 
 /// The stand-in's buffers, from the first place in `lists` where it bound
@@ -995,7 +997,14 @@ pub fn find_ambient<'a>(lists: impl IntoIterator<Item = &'a [Cmd]>) -> Option<Am
             if let ([Some(a), Some(b)], [Some(cells), Some(points), Some(stats)]) = (tables, views)
                 && a != b
             {
-                return Some(Ambient { cells, points, stats, size: [values[6], values[7]] });
+                let near = f32::from_bits(values[4]);
+                let tan_y = f32::from_bits(values[5]);
+                let camera = if near.is_finite() && near > 0.0 && tan_y.is_finite() && tan_y > 0.0 {
+                    [near, tan_y]
+                } else {
+                    [0.1, 0.45]
+                };
+                return Some(Ambient { cells, points, stats, size: [values[6], values[7]], camera });
             }
         }
     }
@@ -1160,7 +1169,8 @@ pub fn ambient(cmds: Vec<Cmd>, edit: AmbientEdit) -> (Vec<Cmd>, u32) {
         let passes = if same {
             vec![(keep, [8, 9, 1]), (mean, [1, 1, 1])]
         } else {
-            let mut passes = vec![(place, [8, 9, 1]), (gather, [20, 45, 1]), (tally, [20, 45, 1]), (typical, [1, 1, 1])];
+            let pts = crate::ambient::POINTS_GROUPS;
+            let mut passes = vec![(place, [8, 9, 1]), (gather, pts), (tally, pts), (typical, [1, 1, 1])];
             if edit.level != Some(0.0) {
                 passes.push((raise_pass, raise));
             }
@@ -1185,10 +1195,10 @@ pub fn ambient(cmds: Vec<Cmd>, edit: AmbientEdit) -> (Vec<Cmd>, u32) {
 /// signature, arguments and pipeline the list had, again. How many times.
 pub fn reflect(
     cmds: Vec<Cmd>,
-    resolves: &HashSet<u32>,
+    resolves: &HashMap<u32, (u8, u32)>,
     ambient: &Ambient,
     words: &[u32; 15],
-    (depth, image, probe): ((u8, u32), (u8, u32), (u8, u32)),
+    (depth, probe): ((u8, u32), (u8, u32)),
 ) -> (Vec<Cmd>, u32) {
     let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
     let mut n = 0;
@@ -1221,12 +1231,14 @@ pub fn reflect(
             Cmd::Table { graphics: false, .. } | Cmd::RootView { graphics: false, .. } => given.push(c.clone()),
             _ => {}
         }
-        let after = matches!(c, Cmd::Dispatch { .. } | Cmd::Indirect { .. }) && resolves.contains(&bound);
+        let image = matches!(c, Cmd::Dispatch { .. } | Cmd::Indirect { .. })
+            .then(|| resolves.get(&bound).copied())
+            .flatten();
         out.push(c);
         let place = |(param, dwords): (u8, u32)| {
             user.get(4 + usize::from(param)).map(|&start| (start + dwords * 4) / 32)
         };
-        let (Some(root), true, Some(depth), Some(image)) = (root, after, place(depth), place(image)) else {
+        let (Some(root), Some(image), Some(depth)) = (root, image.and_then(place), place(depth)) else {
             continue;
         };
         if heap == NONE {
@@ -1249,7 +1261,7 @@ pub fn reflect(
             view(6, REFLECT_SKIES),
             Cmd::Table { graphics: false, param: 7, heap, slot: probe },
             Cmd::Pipeline { pso: REFLECT_SKY },
-            Cmd::Dispatch { groups: [20, 45, 1] },
+            Cmd::Dispatch { groups: crate::ambient::POINTS_GROUPS },
             wait(),
             Cmd::Pipeline { pso: REFLECT_MIRROR },
             Cmd::Dispatch { groups: [w.div_ceil(8), h.div_ceil(8), 1] },
@@ -1281,7 +1293,7 @@ mod tests {
             Cmd::Dispatch { groups: [8, 9, 1] },
         ];
         let ambient = find_ambient([ambient_list.as_slice()]).expect("found");
-        assert_eq!(ambient, Ambient { cells: 11, points: 12, stats: 13, size: [2560, 1440] });
+        assert_eq!(ambient, Ambient { cells: 11, points: 12, stats: 13, size: [2560, 1440], camera: [0.1, 0.45] });
         let mut resolved = vec![Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![0, 0, 0, 0, 32 * 3000, 0] }];
         resolved.extend(ambient_list.iter().cloned());
         let (moved, n) = ambient_depth(resolved, 688);
@@ -1297,8 +1309,8 @@ mod tests {
             Cmd::Pipeline { pso: 6 },
             go(),
         ];
-        let resolves = HashSet::from([7]);
-        let (out, n) = reflect(cmds, &resolves, &ambient, &[0; 15], ((0, 448), (1, 128), (0, 832)));
+        let resolves = HashMap::from([(7, (1, 128))]);
+        let (out, n) = reflect(cmds, &resolves, &ambient, &[0; 15], ((0, 448), (0, 832)));
         assert_eq!(n, 1);
         // Depth at 1000 + 448 / 8, the reflections at 2000 + 128 / 8.
         assert!(out.contains(&Cmd::Table { graphics: false, param: 1, heap: 5, slot: 1056 }));
@@ -1346,7 +1358,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(dispatched, [[8, 9, 1], [20, 45, 1], [20, 45, 1], [1, 1, 1], [8, 4, 1]]);
+        assert_eq!(dispatched, [[8, 9, 1], crate::ambient::POINTS_GROUPS, crate::ambient::POINTS_GROUPS, [1, 1, 1], [8, 4, 1]]);
         assert!(out.contains(&pso(AMBIENT_PASSES[6])) && !out[..10].contains(&pso(8)));
         let next = out.iter().position(|c| *c == pso(77)).unwrap();
         assert_eq!(&out[next + 1..], &cmds[cmds.len() - 8..]);

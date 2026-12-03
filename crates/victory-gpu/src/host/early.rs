@@ -111,6 +111,7 @@ impl Programs {
     }
 
     /// What is bound.
+    #[cfg(feature = "diagnostics")]
     pub(super) fn last(&self) -> Option<String> {
         self.names.get(&self.bound.last()?.1).cloned()
     }
@@ -131,6 +132,19 @@ impl Programs {
         let i = self.bound.partition_point(|b| b.0 as usize <= step);
         let name = i.checked_sub(1).and_then(|i| self.names.get(&self.bound[i].1));
         name.cloned().unwrap_or_else(|| "no program of the title's".to_owned())
+    }
+
+    /// Empties the recorded bindings while keeping modest collection
+    /// capacities so list resets do not churn the heap in diagnostics builds.
+    pub(super) fn clear(&mut self, cap_most: usize) {
+        self.names.clear();
+        if self.names.capacity() > cap_most {
+            self.names.shrink_to(cap_most);
+        }
+        self.bound.clear();
+        if self.bound.capacity() > cap_most {
+            self.bound.shrink_to(cap_most);
+        }
     }
 }
 
@@ -159,6 +173,13 @@ pub(super) struct Unlanded {
     /// How many of `writes` are in `all`.
     joined: usize,
     seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+}
+
+impl Unlanded {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
 }
 
 /// The copies at their place of flights in the air. (Title memory has what it
@@ -247,7 +268,7 @@ fn reads_any(writes: &[(usize, usize, usize)], runs: &[&HostList], steps: bool) 
     let mut all = Vec::new();
     join_ranges(&mut all, writes.iter().map(|w| (w.0, w.1)));
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
+        list.deferred_read().copies.iter().any(|step| match step {
             &Step::Host(_, (from, to)) => steps && touches(&all, from, to),
             Step::Refresh(shadow, at, len) if touches(&all, *at, *at + *len) && !shadow.in_place() => {
                 let own = Arc::as_ptr(shadow) as usize;
