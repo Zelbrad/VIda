@@ -202,6 +202,13 @@ impl Role {
         matches!(self, Self::Reflect(_))
     }
 
+    /// The roles that run beside the fallback lighting ([`hybrid`]): the
+    /// estimate's two (the light around, measured only) and the alpha
+    /// froxels' bound.
+    pub(crate) const fn in_hybrid(self) -> bool {
+        matches!(self, Self::Radiance | Self::Resolve { .. } | Self::Alpha)
+    }
+
     /// Where the title's 288-byte view constants SRV sits in the compute table
     /// for roles that reconstruct view-space positions from depth.
     pub(crate) const fn view_slot(self) -> Option<(u8, u32)> {
@@ -444,6 +451,27 @@ fn parse(set: &str) -> Set {
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+}
+
+/// Beside the fallback lighting (`VICTORY_LIGHT_FALLBACK`, Flamingo's, which
+/// lights rooms and the outdoors): only the alpha froxels' bound (smoke,
+/// particles, glass and haze held to a multiple of the light around, per
+/// place with the local outdoors gate), with the estimate it needs measured
+/// but never added (`VICTORY_LIGHT_HYBRID=1`, with `VICTORY_AMBIENT` set;
+/// unset or 0: one or the other as before). The fallback's own smoke had no
+/// bound: in daytime shade the title's rays, finding nothing, light it with
+/// the sky's blue.
+pub(crate) fn hybrid() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_LIGHT_HYBRID").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        if on {
+            tracing::info!(
+                "VICTORY_LIGHT_HYBRID: the fallback lighting, and beside it only our alpha froxels' bound (smoke, particles, glass)"
+            );
+        }
+        on
+    })
 }
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
@@ -3051,22 +3079,32 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
+    let (mut level, mut constant) = match set() {
         Set::Off => return false,
         Set::Estimate(_) => (live::level(), 0.0f32),
         Set::Constant(_) => (0.0, live::level()),
     };
     // The reflections' and alpha froxels' stand-ins need the estimate's cells,
     // points and sky shares even with the indirect light's turned down.
-    let reflect = reflect_level();
-    let glass = glass_reflect_level();
-    let water = water_reflect_level();
-    let raymiss = raymiss_reflect_level();
+    let mut reflect = reflect_level();
+    let mut glass = glass_reflect_level();
+    let mut water = water_reflect_level();
+    let mut raymiss = raymiss_reflect_level();
     let alpha = alpha_limit();
-    let secondary = secondary_level();
-    let lights = lights_level();
-    let laser_depth = laser_depth_on();
-    let particle_depth = particle_depth_on();
+    let mut secondary = secondary_level();
+    let mut lights = lights_level();
+    let mut laser_depth = laser_depth_on();
+    let mut particle_depth = particle_depth_on();
+    if hybrid() {
+        // The fallback lights the picture; ours only measures the light around
+        // (nothing written to the title's images) for the alpha froxels' bound.
+        if !role.in_hybrid() {
+            return false;
+        }
+        (level, constant) = (0.0, 0.0);
+        (reflect, glass, water, raymiss, secondary, lights) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        (laser_depth, particle_depth) = (false, false);
+    }
     let any_extra = reflect > 0.0 || glass > 0.0 || water > 0.0 || raymiss > 0.0 || alpha > 0.0;
     let lit = level > 0.0 || constant > 0.0;
     let need_depth_cache = laser_depth || particle_depth;
@@ -3126,11 +3164,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     } else {
         FALLBACK_CAMERA
     };
-    static SAID: Mutex<u32> = Mutex::new(0);
+    // Told once per role (a role that never shows here never ran), and a
+    // dozen times in all.
+    static SAID: Mutex<(u32, Vec<std::mem::Discriminant<Role>>)> = Mutex::new((0, Vec::new()));
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 12 {
-            *said += 1;
+        let kind = std::mem::discriminant(&role);
+        let new_kind = !said.1.contains(&kind);
+        if new_kind || said.0 < 12 {
+            said.0 += 1;
+            if new_kind {
+                said.1.push(kind);
+            }
             tracing::info!(
                 ?role,
                 size = ?views.size,

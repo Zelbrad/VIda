@@ -146,6 +146,28 @@ pub(crate) static AMBIENT_AIR: LiveF32 =
 /// `0` or `off`: what the title has).
 pub(crate) static AMBIENT_ALPHA: LiveF32 = LiveF32::new("VICTORY_AMBIENT_ALPHA", alpha_at_start);
 
+/// The fallback lighting's (`crate::fallback`, Flamingo V4) settings steered
+/// live; read only with `VICTORY_LIGHT_HYBRID=1` (otherwise it keeps what its
+/// switches set at the start). Each starts at what this run's switches and
+/// version set ([`hybrid_start`]).
+pub(crate) static FB_LEVEL: LiveF32 = LiveF32::new("VICTORY_LIGHT_HYBRID level", || hybrid_start(0));
+pub(crate) static FB_INDOOR: LiveF32 = LiveF32::new("VICTORY_LIGHT_HYBRID indoor", || hybrid_start(1));
+pub(crate) static FB_AIR: LiveF32 = LiveF32::new("VICTORY_LIGHT_HYBRID air", || hybrid_start(2));
+pub(crate) static FB_MOST: LiveF32 = LiveF32::new("VICTORY_LIGHT_HYBRID most", || hybrid_start(3));
+pub(crate) static FB_DETAIL: LiveF32 = LiveF32::new("VICTORY_LIGHT_HYBRID detail", || hybrid_start(4));
+pub(crate) static FB_HAZE: LiveF32 = LiveF32::new("VICTORY_LIGHT_HYBRID haze", || hybrid_start(5));
+pub(crate) static FB_PROBE: LiveF32 = LiveF32::new("VICTORY_LIGHT_HYBRID probe", || hybrid_start(6));
+
+#[cfg(windows)]
+fn hybrid_start(which: usize) -> f32 {
+    crate::fallback::hybrid_start(which)
+}
+
+#[cfg(not(windows))]
+fn hybrid_start(which: usize) -> f32 {
+    [0.8, 1.0, 1.5, 4.0, 1.0, 1.0, 1.0].get(which).copied().unwrap_or(0.0)
+}
+
 #[cfg(windows)]
 fn alpha_at_start() -> f32 {
     crate::ambient::alpha_at_start()
@@ -538,7 +560,56 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 42] = [
+    static ENTRIES: [Entry; 49] = [
+        Entry {
+            group: "Lighting",
+            label: "Room light",
+            description: "Flamingo (hybrid): the share of the light around the room that it lights to. Also lifts its cap on the sky's light outdoors.",
+            kind: number(&FB_LEVEL, 0.05, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Room boost",
+            description: "Flamingo (hybrid): rooms only. The light it raises dark places to, times this; where the game's own light is above it (outdoors) nothing changes.",
+            kind: number(&FB_INDOOR, 0.25, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Air & smoke limit",
+            description: "Flamingo (hybrid): the most the air (haze, smoke lit by it) shines, as a multiple of the light around. Lower: darker. 0: no limit, the game's own.",
+            kind: number(&FB_AIR, 0.0, 8.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Outdoor sky cap",
+            description: "Flamingo (hybrid): the game's own light counts up to this many times the room light. Higher: the shade outdoors keeps more of the sky's light.",
+            kind: number(&FB_MOST, 0.25, 16.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Contact shade",
+            description: "Flamingo (hybrid): the near shade of contact (arm against the body, folds, pillows), on everything it lights. 0: off.",
+            kind: number(&FB_DETAIL, 0.0, 1.0, 2, ""),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Haze in room colour",
+            description: "Flamingo (hybrid): the air near the eye held to the light in its direction and given that light's colour, not the sky's blue. 0: off.",
+            kind: number(&FB_HAZE, 0.0, 1.0, 2, ""),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Probe sky limit",
+            description: "Flamingo (hybrid): the screen probes' rays that found nothing held to this share of the room's light (the white beds, the blue light indoors). Higher: brighter rooms.",
+            kind: number(&FB_PROBE, 0.05, 4.0, 2, "×"),
+            apply: None,
+        },
         Entry {
             group: "Lighting",
             label: "Indirect light",

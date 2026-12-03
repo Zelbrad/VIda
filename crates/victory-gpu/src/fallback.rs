@@ -459,6 +459,15 @@ fn refine_of(var: impl Fn(&str) -> Option<String>) -> Refine {
 }
 
 fn refine() -> Refine {
+    let at_start = refine_at_start();
+    if crate::ambient::hybrid() {
+        use crate::live::{FB_DETAIL, FB_HAZE};
+        return Refine { detail: FB_DETAIL.get().clamp(0.0, 1.0), haze: FB_HAZE.get().clamp(0.0, 1.0), ..at_start };
+    }
+    at_start
+}
+
+fn refine_at_start() -> Refine {
     static SET: OnceLock<Refine> = OnceLock::new();
     *SET.get_or_init(|| refine_of(var))
 }
@@ -837,11 +846,49 @@ fn once() -> bool {
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
+    if crate::ambient::hybrid() {
+        return crate::live::FB_AIR.get().max(0.0);
+    }
+    air_at_start()
+}
+
+fn air_at_start() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = var("VICTORY_AMBIENT_AIR").unwrap_or_default();
         set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
     })
+}
+
+/// What the menu's rows for this lighting start at (`crate::live::FB_*`,
+/// read with `VICTORY_LIGHT_HYBRID=1`): 0 the estimate's share, 1 `indoor`,
+/// 2 the air's bound, 3 `most`, 4 `detail`, 5 `haze`, 6 the probes' clamp's
+/// share; as this run's switches and version set them.
+pub(crate) fn hybrid_start(which: usize) -> f32 {
+    match which {
+        0 => match set() {
+            Set::Estimate(level) => level,
+            _ => 0.8,
+        },
+        1 => indoor_at_start(),
+        2 => air_at_start(),
+        3 => knobs().most,
+        4 => refine_at_start().detail,
+        5 => refine_at_start().haze,
+        6 => probe_clamp().map_or(1.0, |p| p.share),
+        _ => 0.0,
+    }
+}
+
+/// The share of the estimate (`hybrid`: the menu's, never under 0.05: at 0
+/// the bound on the title's light would black out the sky's light too).
+fn level_now(level: f32) -> f32 {
+    if crate::ambient::hybrid() { crate::live::FB_LEVEL.get().max(0.05) } else { level }
+}
+
+/// `most` (`hybrid`: the menu's).
+fn most_now() -> f32 {
+    if crate::ambient::hybrid() { crate::live::FB_MOST.get().max(0.25) } else { knobs().most }
 }
 
 /// `VICTORY_LIGHT_FALLBACK_INDOOR=<factor>` (0.25 to 3; unset or anything
@@ -862,6 +909,13 @@ fn air() -> f32 {
 /// light comes back to it a frame later (as surfaces send it out), so the
 /// rise in a room is somewhat more than the factor.
 fn indoor() -> f32 {
+    if crate::ambient::hybrid() {
+        return crate::live::FB_INDOOR.get().clamp(0.25, 3.0);
+    }
+    indoor_at_start()
+}
+
+fn indoor_at_start() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| parse_indoor(std::env::var("VICTORY_LIGHT_FALLBACK_INDOOR").ok().as_deref()))
 }
@@ -1876,7 +1930,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, _) if specular().is_some() || probe_clamp().is_some() => (0.0, 0.0),
         (_, Set::Off, _) => return false,
-        (_, Set::Estimate(level), _) => (level, 0.0f32),
+        (_, Set::Estimate(level), _) => (level_now(level), 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
     };
     let estimate = role == Role::Miss || constant == 0.0;
@@ -1929,7 +1983,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = knobs().most.to_bits();
+    words[9] = most_now().to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     // (Diagnostics: the texels the estimate leaves as sky painted yellow.)
@@ -2912,6 +2966,7 @@ pub(crate) fn miss_image() -> usize {
 /// again).
 pub(crate) fn probe_clamp_before(list: &HostList, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<Tinting> {
     let ProbeClamp { share, sky } = probe_clamp()?;
+    let share = if crate::ambient::hybrid() { crate::live::FB_PROBE.get().max(0.05) } else { share };
     let held = KEPT
         .load(AtomicOrdering::Relaxed)
         .then(pass)

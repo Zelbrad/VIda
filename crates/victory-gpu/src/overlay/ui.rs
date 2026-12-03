@@ -1502,6 +1502,25 @@ fn lighting_tab(ui: &mut egui::Ui, state: &mut MenuState, ambient_on: bool, body
                 );
                 ui.add_space(6.0);
             }
+            if crate::ambient::hybrid() {
+                section_heading(ui, "FLAMINGO LIGHTING (HYBRID)");
+                note(
+                    ui,
+                    "These steer the lighting this run uses. Of the rows below only Glass & smoke limit is used; Indirect light and Air glow limit are not.",
+                    AMBER,
+                );
+                for name in [
+                    "VICTORY_LIGHT_HYBRID level",
+                    "VICTORY_LIGHT_HYBRID indoor",
+                    "VICTORY_LIGHT_HYBRID air",
+                    "VICTORY_LIGHT_HYBRID most",
+                    "VICTORY_LIGHT_HYBRID detail",
+                    "VICTORY_LIGHT_HYBRID haze",
+                    "VICTORY_LIGHT_HYBRID probe",
+                ] {
+                    entry_row_by_name(ui, state, name, &mut inspector);
+                }
+            }
             section_heading(ui, "INDIRECT LIGHT");
             for name in [
                 "VICTORY_AMBIENT",

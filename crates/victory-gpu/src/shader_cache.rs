@@ -637,7 +637,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
                 let mut key = blake3::Hasher::new();
                 key.update(&build());
                 key.update(&mark);
-                cached(cache, key.finalize().as_bytes(), container, translate, refresh_in_runs())
+                cached_with_pack(cache, PACK.get(), key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
             }
             None => translate(container),
         };

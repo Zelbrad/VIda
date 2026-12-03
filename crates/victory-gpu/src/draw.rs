@@ -4477,14 +4477,20 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(held) = &held {
             self.fb_tint_after(list, held);
-        } else if fallback_hooks::fallback_on() {
-            self.fb_after(list, p);
-        } else if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
-            && self.ambient(list, p, role, [x, y, z])
-        {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+        } else {
+            let fallback = fallback_hooks::fallback_on();
+            if fallback {
+                self.fb_after(list, p);
+            }
+            // Ours after the fallback's only beside it (`crate::ambient::hybrid`).
+            if (!fallback || crate::ambient::hybrid())
+                && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+                && crate::ambient::on()
+                && self.ambient(list, p, role, [x, y, z])
+            {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -7032,14 +7038,20 @@ impl State {
             // so does the miss program the fallback lighting follows.
             if let Some(held) = &held {
                 self.fb_tint_after(list, held);
-            } else if fallback_hooks::fallback_on() {
-                self.fb_after(list, p);
-            } else if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && crate::ambient::on()
-                && self.ambient(list, p, role, [0, 0, 0])
-            {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+            } else {
+                let fallback = fallback_hooks::fallback_on();
+                if fallback {
+                    self.fb_after(list, p);
+                }
+                // Ours after the fallback's only beside it (`crate::ambient::hybrid`).
+                if (!fallback || crate::ambient::hybrid())
+                    && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+                    && crate::ambient::on()
+                    && self.ambient(list, p, role, [0, 0, 0])
+                {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
             }
         } else {
             self.drew(list, Some(p));
