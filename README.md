@@ -5,10 +5,12 @@
   </picture>
 </p>
 
-> **VIda** is an everyday play build of ReVIctory-Plus: trees, puddles and car panels
-> fixed. **To play it, start with [README-VIda.md](README-VIda.md)** and the
-> [latest release](../../releases/latest). The rest of this page is ReVIctory's own
-> documentation, which VIda builds on.
+> **This is VIda-RT**: VIda with the game's own ray tracing on the graphics card's RT
+> hardware. **To play it, start with [README-VIda-RT.md](README-VIda-RT.md)** and the
+> [VIda-RT release](../../releases/tag/rt-v1.0). The rest of this page is ReVIctory's
+> own documentation, which VIda builds on.
+
+[![VIda-RT trailer](https://i.vimeocdn.com/video/2233866444-fcac649b49161cb25306a0c2af0ccb23fced03734f55a457670603dde46ea070-d_1280)](https://vimeo.com/1252659238)
 
 # ReVIctory
 
