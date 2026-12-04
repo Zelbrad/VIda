@@ -743,12 +743,17 @@ fn give_mapped_card_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
     if alloc == 0
         || alloc > MAPPED_SPARE_MAX_ONE
         || crate::residency::pressured()
-        || crate::commit::low()
+        || crate::commit::pressed()
     {
         return;
     }
+    let limit = if crate::commit::low() {
+        (mapped_spare_most() / 4).max(16 << 20).min(mapped_spare_most())
+    } else {
+        mapped_spare_most()
+    };
     let mut spare = MAPPED_CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if spare.bytes + alloc <= mapped_spare_most() {
+    if spare.bytes + alloc <= limit {
         spare.bytes += alloc;
         spare.kept.push((buffer, data as usize, alloc));
     }
@@ -798,11 +803,12 @@ fn give_exact_buffer(buffer: ID3D12Resource, data: *mut u8, alloc: u64) {
     if alloc == 0
         || alloc > EXACT_SPARE_MAX_ONE
         || crate::residency::pressured()
-        || crate::commit::low()
+        || crate::commit::pressed()
     {
         return;
     }
-    let limit = exact_spare_most(crate::residency::limited_host_ram());
+    let base = exact_spare_most(crate::residency::limited_host_ram());
+    let limit = if crate::commit::low() { (base / 4).min(32 << 20) } else { base };
     let mut spare = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
     if spare.bytes + alloc <= limit {
         spare.bytes += alloc;
@@ -842,7 +848,7 @@ fn give_card_uav_buffer(buffer: ID3D12Resource, size: u64) {
     if size == 0
         || size > CARD_UAV_SPARE_MAX_ONE
         || crate::residency::pressured()
-        || crate::commit::low()
+        || crate::commit::pressed()
     {
         return;
     }
@@ -851,8 +857,9 @@ fn give_card_uav_buffer(buffer: ID3D12Resource, size: u64) {
     {
         return;
     }
+    let limit = if crate::commit::low() { CARD_UAV_SPARE_MOST / 2 } else { CARD_UAV_SPARE_MOST };
     let mut spare = CARD_UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if spare.bytes + size <= CARD_UAV_SPARE_MOST {
+    if spare.bytes + size <= limit {
         spare.bytes += size;
         spare.kept.push((buffer, size));
     }

@@ -366,6 +366,7 @@ pub(super) static PLANE_UPLOAD_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::ne
 pub(super) const PLANE_UPLOAD_MAX_ONE: u64 = 16 << 20;
 pub(super) const PLANE_UPLOAD_MOST: u64 = 64 << 20;
 pub(super) const PLANE_UPLOAD_MOST_LIMITED: u64 = 32 << 20;
+pub(super) const PLANE_UPLOAD_MOST_LOW: u64 = 16 << 20;
 
 pub(super) fn plane_upload_bucket(size: u64) -> u64 {
     if size > 0 && size <= PLANE_UPLOAD_MAX_ONE {
@@ -375,8 +376,14 @@ pub(super) fn plane_upload_bucket(size: u64) -> u64 {
     }
 }
 
-pub(super) fn plane_upload_limit(limited: bool) -> u64 {
-    if limited { PLANE_UPLOAD_MOST_LIMITED } else { PLANE_UPLOAD_MOST }
+pub(super) fn plane_upload_limit(limited: bool, commit_low: bool) -> u64 {
+    if commit_low {
+        PLANE_UPLOAD_MOST_LOW
+    } else if limited {
+        PLANE_UPLOAD_MOST_LIMITED
+    } else {
+        PLANE_UPLOAD_MOST
+    }
 }
 
 pub(super) fn take_plane_upload(host: &Host, size: u64) -> Option<(Chunk, u64)> {
@@ -397,8 +404,12 @@ pub(super) fn give_plane_uploads(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
-    let can_keep = scratch_pool() && !crate::residency::pressured() && !crate::commit::low();
-    let limit = plane_upload_limit(crate::residency::limited_host_ram());
+    // Under `commit::low()` (<8 GiB left), reduce cap to 16 MiB instead of
+    // zeroing the pool so TLAS/BLAS staging buffers still recycle without
+    // triggering hundreds of thousands of MakeResident waits; drop only when
+    // actually `pressed()` or residency-pressured.
+    let can_keep = scratch_pool() && !crate::residency::pressured() && !crate::commit::pressed();
+    let limit = plane_upload_limit(crate::residency::limited_host_ram(), crate::commit::low());
     let mut freed = Vec::new();
     if can_keep {
         let mut spare = PLANE_UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -422,9 +433,14 @@ pub(super) const SHARED_SPARE_MIN_BUCKET: u64 = 64 << 10;
 pub(super) const SHARED_SPARE_MAX_ONE: u64 = 8 << 20;
 pub(super) const SHARED_SPARE_MOST: u64 = 128 << 20;
 pub(super) const SHARED_SPARE_MOST_LIMITED: u64 = 64 << 20;
+pub(super) const SHARED_SPARE_MOST_LOW: u64 = 16 << 20;
 
 pub(super) fn shared_spare_limit(limited: bool) -> u64 {
     if limited { SHARED_SPARE_MOST_LIMITED } else { SHARED_SPARE_MOST }
+}
+
+pub(super) fn shared_spare_limit_for(limited: bool, commit_low: bool) -> u64 {
+    if commit_low { SHARED_SPARE_MOST_LOW } else { shared_spare_limit(limited) }
 }
 
 pub(super) fn shared_bucket_for(size: u64, nvidia_mode: bool) -> u64 {
@@ -452,10 +468,10 @@ pub(crate) fn take_shared_buffer(host: &Host, size: u64, zero: bool) -> Option<(
 
 pub(crate) fn give_shared_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
     let alloc = shared_bucket_for(size, victory_shader::emit::nvidia_mode());
-    if alloc == 0 || alloc > SHARED_SPARE_MAX_ONE || crate::residency::pressured() || crate::commit::low() {
+    if alloc == 0 || alloc > SHARED_SPARE_MAX_ONE || crate::residency::pressured() || crate::commit::pressed() {
         return;
     }
-    let limit = shared_spare_limit(crate::residency::limited_host_ram());
+    let limit = shared_spare_limit_for(crate::residency::limited_host_ram(), crate::commit::low());
     let chunk = Chunk { buffer, data: data as usize };
     let back = SHARED_RESIDENT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(chunk, alloc, limit);
     drop(back);
@@ -468,9 +484,14 @@ pub(super) static LIST_UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [Mutex::new(Spar
 pub(super) const LIST_UPLOAD_MAX_ONE: u64 = 4 << 20;
 pub(super) const LIST_UPLOAD_MOST: u64 = 64 << 20;
 pub(super) const LIST_UPLOAD_MOST_LIMITED: u64 = 32 << 20;
+pub(super) const LIST_UPLOAD_MOST_LOW: u64 = 16 << 20;
 
 pub(super) fn list_upload_limit(limited: bool) -> u64 {
     if limited { LIST_UPLOAD_MOST_LIMITED } else { LIST_UPLOAD_MOST }
+}
+
+pub(super) fn list_upload_limit_for(limited: bool, commit_low: bool) -> u64 {
+    if commit_low { LIST_UPLOAD_MOST_LOW } else { list_upload_limit(limited) }
 }
 
 pub(super) fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<(ID3D12Resource, *mut u8, u64, bool)> {
@@ -502,8 +523,8 @@ pub(super) fn give_list_uploads(uploads: &mut Vec<HeldUpload>) {
     if uploads.is_empty() {
         return;
     }
-    let can_keep = !crate::residency::pressured() && !crate::commit::low();
-    let limit = list_upload_limit(crate::residency::limited_host_ram());
+    let can_keep = !crate::residency::pressured() && !crate::commit::pressed();
+    let limit = list_upload_limit_for(crate::residency::limited_host_ram(), crate::commit::low());
     let mut freed: Vec<ID3D12Resource> = Vec::new();
     let mut by_kind: [Vec<(Chunk, u64)>; 2] = [Vec::new(), Vec::new()];
     for u in uploads.drain(..) {

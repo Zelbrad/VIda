@@ -61,8 +61,9 @@ fn low_line() -> u64 {
 }
 
 /// Under this much commit left the valve lets go of everything that can be
-/// made again (`VICTORY_COMMIT_FLOOR_MB`, 4096).
-pub(crate) const FLOOR: u64 = 4 << 30;
+/// made again (`VICTORY_COMMIT_FLOOR_MB`, 2048). Lowered from 4 GiB so a 32 GB
+/// PC with ~3-5 GiB commit left does not trip and stay locked for the whole run.
+pub(crate) const FLOOR: u64 = 2 << 30;
 
 fn floor() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
@@ -70,8 +71,9 @@ fn floor() -> u64 {
 }
 
 /// The valve lets go again only this far above the floor: a value near the
-/// floor does not engage it every second.
-const AGAIN: u64 = 2 << 30;
+/// floor does not engage it every second, while 1 GiB (instead of 2 GiB)
+/// allows release once a sweep frees headroom.
+const AGAIN: u64 = 1 << 30;
 
 /// The last sample: commit left in bytes (`u64::MAX`: none yet).
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -165,10 +167,11 @@ pub(crate) fn pressed() -> bool {
 
 /// The longest a cache of the card's memory keeps something idle, in
 /// milliseconds, given what it would keep it for (`kept`): 30 s under
-/// [`LOW`], 3 s under the floor.
+/// [`LOW`], 10 s under the floor (3 s evicted active flight textures while
+/// VRAM was only 66% full).
 pub(crate) fn card_idle_ms(kept: u64) -> u64 {
     if pressed() {
-        kept.min(3_000)
+        kept.min(10_000)
     } else if low() {
         kept.min(30_000)
     } else {
@@ -281,13 +284,13 @@ mod tests {
 
     #[test]
     fn the_valve_engages_under_the_floor_and_lets_go_above_it_with_room() {
-        let floor = 4 * GIB;
-        assert!(!next_pressed(false, 5 * GIB, floor));
+        let floor = 2 * GIB;
+        assert!(!next_pressed(false, 3 * GIB, floor));
         assert!(!next_pressed(false, floor, floor));
         assert!(next_pressed(false, floor - 1, floor));
-        // Engaged: stays so until 2 GiB above the floor.
-        assert!(next_pressed(true, 5 * GIB, floor));
-        assert!(next_pressed(true, 6 * GIB - 1, floor));
-        assert!(!next_pressed(true, 6 * GIB, floor));
+        // Engaged: stays so until 1 GiB above the floor (3 GiB).
+        assert!(next_pressed(true, 2 * GIB + (512 << 20), floor));
+        assert!(next_pressed(true, 3 * GIB - 1, floor));
+        assert!(!next_pressed(true, 3 * GIB, floor));
     }
 }
