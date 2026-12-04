@@ -9,9 +9,15 @@
 
 **VIda with the game's own ray tracing, running on your graphics card's ray-tracing hardware.**
 
+**The trailer (15 seconds):**
+
+https://github.com/user-attachments/assets/2d82df80-8a9a-4d67-baeb-c4782b667dcd
+
+**A full mission (11 minutes, recorded while playing), on Vimeo:**
+
 [![VIda-RT: a full mission](https://github.com/Zelbrad/VIda/releases/download/rt-v1.0/vida-rt-mission.jpg)](https://vimeo.com/1252779244)
 
-**▶ Click the picture to watch a full mission** (11 minutes, recorded while playing). **[▶ The 15-second trailer](https://github.com/Zelbrad/VIda/releases/download/rt-v1.0/VIda-RT-gameplay-clip.mp4)** (video file).
+**▶ Click the picture to watch the full mission.**
 
 VIda-RT is VIda (an everyday play build of ReVIctory) with ray tracing turned on. It is not
 a filter or an added effect. The game's ray-traced light, shadows and reflections are the
