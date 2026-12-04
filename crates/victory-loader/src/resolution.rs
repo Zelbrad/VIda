@@ -914,6 +914,15 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
+/// VIda: whether the interface is scaled to the output (`VICTORY_UI_SCALE`, on
+/// unless `0`). Off: the fwui scale and the map cursor patches stay out, the
+/// interface as VIda v1.2 drew it. With them, at 3440x1440, markers fixed to
+/// places in the world (a mailbox, a bank) and the radio wheel's selection
+/// were drawn away from where they belong.
+pub fn asked_ui_scale() -> bool {
+    std::env::var_os("VICTORY_UI_SCALE").is_none_or(|v| v != "0")
+}
+
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
@@ -936,6 +945,7 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: bool, own_interface: bool) {
+    let own_interface = own_interface || !asked_ui_scale();
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     let mut patch_aspect = asked_ultrawide();
     if let Some((w, h)) = asked_output() {
