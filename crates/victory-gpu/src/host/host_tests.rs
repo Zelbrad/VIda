@@ -99,8 +99,11 @@ mod spare {
         assert_eq!(super::plane_upload_bucket(3_218_416), 4 << 20);
         assert_eq!(super::plane_upload_bucket(16 << 20), 16 << 20);
         assert_eq!(super::plane_upload_bucket((16 << 20) + 1), (16 << 20) + 1);
-        assert_eq!(super::plane_upload_limit(true, false), super::PLANE_UPLOAD_MOST_LIMITED);
-        assert_eq!(super::plane_upload_limit(false, true), super::PLANE_UPLOAD_MOST_LOW);
+        assert_eq!(super::plane_upload_limit(false, false, false), super::PLANE_UPLOAD_MOST);
+        assert_eq!(super::plane_upload_limit(true, false, false), super::PLANE_UPLOAD_MOST_LIMITED);
+        assert_eq!(super::plane_upload_limit(false, true, false), super::PLANE_UPLOAD_MOST_LOW);
+        assert_eq!(super::plane_upload_limit(false, true, true), super::PLANE_UPLOAD_MOST_PRESSED);
+        assert_eq!(super::plane_upload_limit(false, false, true), super::PLANE_UPLOAD_MOST_PRESSED);
         assert_eq!(super::shared_spare_limit_for(false, true), super::SHARED_SPARE_MOST_LOW);
         assert_eq!(super::list_upload_limit_for(false, true), super::LIST_UPLOAD_MOST_LOW);
     }

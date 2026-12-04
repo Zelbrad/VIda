@@ -352,8 +352,28 @@ pub(super) fn trim_spare_chunks() {
     }
     let freed_plane = {
         let mut spare = PLANE_UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        let keep_floor = if crate::hwrt::active() && !crate::residency::pressured() {
+            PLANE_UPLOAD_MOST_PRESSED
+        } else {
+            0
+        };
+        if keep_floor == 0 {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        } else {
+            let mut over = spare.bytes.saturating_sub(keep_floor);
+            let mut count = 0usize;
+            for (_, size) in &spare.kept {
+                if over == 0 {
+                    break;
+                }
+                over = over.saturating_sub(*size);
+                count += 1;
+            }
+            let drained: Vec<(Chunk, u64)> = spare.kept.drain(..count).collect();
+            spare.bytes -= drained.iter().map(|(_, s)| *s).sum::<u64>();
+            drained
+        }
     };
     drop(freed_plane);
 }
@@ -367,6 +387,7 @@ pub(super) const PLANE_UPLOAD_MAX_ONE: u64 = 16 << 20;
 pub(super) const PLANE_UPLOAD_MOST: u64 = 64 << 20;
 pub(super) const PLANE_UPLOAD_MOST_LIMITED: u64 = 32 << 20;
 pub(super) const PLANE_UPLOAD_MOST_LOW: u64 = 16 << 20;
+pub(super) const PLANE_UPLOAD_MOST_PRESSED: u64 = 8 << 20;
 
 pub(super) fn plane_upload_bucket(size: u64) -> u64 {
     if size > 0 && size <= PLANE_UPLOAD_MAX_ONE {
@@ -376,8 +397,10 @@ pub(super) fn plane_upload_bucket(size: u64) -> u64 {
     }
 }
 
-pub(super) fn plane_upload_limit(limited: bool, commit_low: bool) -> u64 {
-    if commit_low {
+pub(super) fn plane_upload_limit(limited: bool, commit_low: bool, pressed: bool) -> u64 {
+    if pressed {
+        PLANE_UPLOAD_MOST_PRESSED
+    } else if commit_low {
         PLANE_UPLOAD_MOST_LOW
     } else if limited {
         PLANE_UPLOAD_MOST_LIMITED
@@ -395,7 +418,7 @@ pub(super) fn take_plane_upload(host: &Host, size: u64) -> Option<(Chunk, u64)> 
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some((chunk, alloc));
     }
-    let (buffer, data) = host.upload_buffer(alloc)?;
+    let (buffer, data) = host.later_upload_buffer(alloc)?;
     name(&buffer, || "hwrt plane upload".into());
     Some((Chunk { buffer, data: data as usize }, alloc))
 }
@@ -404,12 +427,17 @@ pub(super) fn give_plane_uploads(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
-    // Under `commit::low()` (<8 GiB left), reduce cap to 16 MiB instead of
-    // zeroing the pool so TLAS/BLAS staging buffers still recycle without
-    // triggering hundreds of thousands of MakeResident waits; drop only when
-    // actually `pressed()` or residency-pressured.
-    let can_keep = scratch_pool() && !crate::residency::pressured() && !crate::commit::pressed();
-    let limit = plane_upload_limit(crate::residency::limited_host_ram(), crate::commit::low());
+    // Under `commit::low()` (<8 GiB left), reduce cap to 16 MiB; even under
+    // `commit::pressed()` (valve engaged), keep an 8 MiB spare floor so TLAS
+    // remap tables and small BLAS staging chunks stay pooled instead of
+    // churning allocations on every TLAS build. Drop to 0 only under
+    // `residency::pressured()`.
+    let can_keep = scratch_pool() && !crate::residency::pressured();
+    let limit = plane_upload_limit(
+        crate::residency::limited_host_ram(),
+        crate::commit::low(),
+        crate::commit::pressed(),
+    );
     let mut freed = Vec::new();
     if can_keep {
         let mut spare = PLANE_UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());

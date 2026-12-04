@@ -1555,7 +1555,23 @@ impl Host {
 
     #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let caller = std::panic::Location::caller();
+        self.upload_buffer_for(size, false, std::panic::Location::caller())
+    }
+
+    /// [`Host::upload_buffer`] that only lists recorded after it is made name
+    /// (for example [`HostList::plane_upload`] in `crate::hwrt`): resident at
+    /// creation, avoiding synchronous `MakeResident` stalls on pool misses.
+    #[track_caller]
+    pub(crate) fn later_upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_for(size, true, std::panic::Location::caller())
+    }
+
+    fn upload_buffer_for(
+        &self,
+        size: u64,
+        later: bool,
+        caller: &'static std::panic::Location<'static>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -1582,7 +1598,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if later { D3D12_HEAP_FLAG_NONE } else { not_resident() },
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -1590,7 +1606,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    if !later {
+                        resident(&self.device, b)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
