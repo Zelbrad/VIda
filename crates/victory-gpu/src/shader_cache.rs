@@ -494,6 +494,19 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::wave32_relax() {
             bytes.extend_from_slice(b"VICTORY_WAVE32_RELAX=1");
         }
+        // Hardware ray tracing (Darner's port): lifted traversal loops and
+        // forced misses. Only when on, so the translations without it keep
+        // their key.
+        if victory_shader::emit::hw_rt() {
+            bytes.extend_from_slice(b"VICTORY_HW_RT=1");
+            if !victory_shader::emit::hw_rt_lift() {
+                bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0");
+            }
+            if let Some(why) = std::env::var_os("VICTORY_HW_RT_WHY") {
+                bytes.extend_from_slice(b"VICTORY_HW_RT_WHY=");
+                bytes.extend_from_slice(why.as_encoded_bytes());
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -1067,6 +1080,23 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // With `VICTORY_HW_RT=1`: the ray queries' record after the rest, none
+    // for a program without any (so every other entry is as before).
+    // Ported from Darner d8a3dec `shader_cache.rs`.
+    let q = &s.ray_queries;
+    if *q != victory_shader::emit::RayQueries::default() {
+        word(&mut out, q.tlas_srvs.len() as u32);
+        for &(tlas, table, dword) in &q.tlas_srvs {
+            word(&mut out, u32::from(tlas));
+            word(&mut out, u32::from(table));
+            word(&mut out, dword);
+        }
+        word(&mut out, u32::from(q.found[0]) | u32::from(q.found[1]) << 16);
+        word(&mut out, u32::from(q.lifted[0]) | u32::from(q.lifted[1]) << 16);
+        let why = q.why.as_deref().unwrap_or("");
+        word(&mut out, why.len() as u32);
+        out.extend(why.as_bytes());
+    }
     out
 }
 
@@ -1137,8 +1167,30 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut ray_queries = victory_shader::emit::RayQueries::default();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        for _ in 0..n.min(64) {
+            ray_queries.tlas_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+        if n > 64 {
+            return None;
+        }
+        let (found, lifted) = (r.word()?, r.word()?);
+        ray_queries.found = [found as u16, (found >> 16) as u16];
+        ray_queries.lifted = [lifted as u16, (lifted >> 16) as u16];
+        let why = r.list()?;
+        if !why.is_empty() {
+            ray_queries.why = Some(String::from_utf8(why).ok()?);
+        }
+    }
     r.0.is_empty().then_some((
         HostShader {
+        ray_queries,
         stage,
         dxil,
         user_data,
@@ -1184,6 +1236,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            ray_queries: Default::default(),
         }
     }
 

@@ -811,6 +811,22 @@ fn check(
     if let Some(keep) = &checks.keep {
         lock(keep).push((label(), shader.clone()));
     }
+    // With hardware ray tracing (`VICTORY_HW_RT=1`): what became of the
+    // program's traversal loops, in the words of Darner's log line.
+    let q = &shader.ray_queries;
+    if q.found() > 0 {
+        t.lines.push(format!(
+            "{}  ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), fell back: {}",
+            label(),
+            q.lifted(),
+            q.found(),
+            q.lifted[0],
+            q.found[0],
+            q.lifted[1],
+            q.found[1],
+            q.why.as_deref().unwrap_or("none"),
+        ));
+    }
     // With `--list`: a hash of the module and of what the host binds for it,
     // to show which shaders a change to the translator touches.
     if t.list {
