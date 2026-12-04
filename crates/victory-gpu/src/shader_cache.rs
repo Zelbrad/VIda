@@ -519,6 +519,9 @@ fn build() -> [u8; 32] {
             if !victory_shader::emit::hw_rt_lift() {
                 bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0");
             }
+            if victory_shader::emit::hwrt_min_t() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_MIN_T=1");
+            }
             if let Some(why) = std::env::var_os("VICTORY_HW_RT_WHY") {
                 bytes.extend_from_slice(b"VICTORY_HW_RT_WHY=");
                 bytes.extend_from_slice(why.as_encoded_bytes());

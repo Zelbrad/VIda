@@ -7733,7 +7733,7 @@ impl<'a> Lower<'a> {
 
 /// `VICTORY_HWRT_MIN_T=1` (off by default, under test, CodeFloe #214): [`Accumulator::min_t`]
 /// live-outs are clamped to the committed hit. In the shader cache key.
-fn min_t_clamp() -> bool {
+pub(crate) fn min_t_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_HWRT_MIN_T").is_ok_and(|v| v.trim() == "1"))
 }

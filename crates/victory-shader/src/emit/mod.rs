@@ -271,6 +271,12 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+/// Whether `VICTORY_HWRT_MIN_T=1` clamps running-minimum candidate hit-distance
+/// accumulators to `CommittedRayT` (CodeFloe #214; keyed in the shader cache).
+pub fn hwrt_min_t() -> bool {
+    lower::rayquery::min_t_clamp()
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {
