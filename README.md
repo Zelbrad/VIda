@@ -10,6 +10,16 @@
 > [latest release](../../releases/latest). The rest of this page is ReVIctory's own
 > documentation, which VIda builds on.
 
+## New: VIda-RT, with ray tracing
+
+[![VIda-RT trailer](https://i.vimeocdn.com/video/2233866444-fcac649b49161cb25306a0c2af0ccb23fced03734f55a457670603dde46ea070-d_1280)](https://vimeo.com/1252659238)
+
+**▶ Click the picture to watch the trailer.** VIda-RT is VIda with the game's own
+ray-traced light, shadows and reflections, running on the graphics card's RT hardware
+(DirectX Raytracing 1.1). Get it from the **[VIda-RT v1.0 release](../../releases/tag/rt-v1.0)**
+and read **[README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)**. It needs more memory
+than VIda (32 GB of RAM and a big page file) and an AMD Radeon RX 9000 card.
+
 # ReVIctory
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that
