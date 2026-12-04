@@ -83,6 +83,11 @@ and more RAM help most. Recording with OBS costs about 8%.
 - **Start OBS (or other capture tools) before the game.** Hooking into the game while it
   runs can reset the graphics driver and close the game.
 - **The first start after an update is slow** (see Setup).
+- **Interface too big on your screen** (most likely at 1920x1080 or other non-ultrawide sizes)?
+  Open `Play-VIda-RT.cmd` in Notepad and change `set "VICTORY_UI_SCALE=0"` to
+  `set "VICTORY_UI_SCALE=1"`. The interface then shrinks to fit your screen. The catch: some
+  icons on the radio wheel (and maybe the map) can sit slightly out of place. A proper fix
+  is coming.
 
 ## Controls
 
