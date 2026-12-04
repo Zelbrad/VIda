@@ -645,6 +645,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.fast_math = super::fast_math();
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
@@ -973,6 +974,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        self.m.f32_denorm = super::f32_denorm();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1103,4 +1105,31 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+/// `RootType::Other` code of a user-data dword the host sets at a draw with a pixel program
+/// translated for the console's sample mask ([`super::with_pixel_mask`]): bit `i` is set when
+/// pixel `i` of each 2x2 quad is drawn, `i` = `x & 1 | (y & 1) << 1` in render-target pixels
+/// ([`quad_place`]). The console's `OMSetSampleMaskX` gives each pixel of the quad 16 sample bits;
+/// a host target of one sample keeps the pixel whose sample 0 bit is set ([`quad_pixels`]). The
+/// metadata's `slot` and `dword` are 0. (0x108 in trustno1-coder/VIctory-NVIDIA, where it was
+/// free; here it is [`USER_PACK_Y`].)
+pub const USER_PIXEL_MASK: u32 = 0x10a;
+
+/// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
+/// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits
+/// `16 * i` to `16 * i + 15` (as RDNA's `PA_SC_AA_MASK_X0Y0_X1Y0` and `_X0Y1_X1Y1` hold them, in
+/// that order: the fork's reading, not checked against a capture of the title). `None` when it
+/// keeps all four pixels: a draw without a mask, for the host. Pure.
+pub fn quad_pixels(mask: u64) -> Option<u32> {
+    let pixels = (0..4).fold(0u32, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+    (pixels != 0xf).then_some(pixels)
+}
+
+/// The place in its 2x2 quad of the pixel at render-target pixel `(x, y)`, as the masked pixel
+/// program finds it from `SV_Position` (whose x and y are the pixel's centre, `x + 0.5`): the
+/// bit of [`USER_PIXEL_MASK`] that keeps it. Pure: what the translated program computes, for
+/// testing.
+pub fn quad_place(x: f32, y: f32) -> u32 {
+    (x as u32 & 1) | (y as u32 & 1) << 1
 }

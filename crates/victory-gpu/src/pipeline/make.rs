@@ -57,6 +57,13 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            // A masked twin (`Shader::masked`) has the title shader's hash: its form tells them
+            // apart (the plain key stays as it was).
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            }
+
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let made = OnceLock::new();
@@ -460,7 +467,10 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     let listed = leave_out();
-    if !listed.is_empty() && shaders.iter().any(|s| listed.contains(&s.hash)) {
+    // VIda: `VICTORY_RUN_LEFT_OUT=1` runs them all the same (`crate::pipeline`
+    // left_out): their pipelines have to be made then (the decal heap's
+    // defragmentation, 02384a60fda6f2d0: road puddles popping, black decals).
+    if !listed.is_empty() && !crate::live::RUN_LEFT_OUT.get() && shaders.iter().any(|s| listed.contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT");
     }
     if water_light_left_out(shaders) {

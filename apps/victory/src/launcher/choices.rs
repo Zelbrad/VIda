@@ -10,17 +10,12 @@ pub(super) type Set = &'static [(&'static str, &'static str)];
 const BASE: Set = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_RELAY", "2"),
-    ("VICTORY_WIDE_BACK", "1"),
-    ("VICTORY_CARD_REHASH_RUNS", "1"),
-    ("VICTORY_JOIN_COPIES", "1"),
-    ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_CARD_STEPS", "2"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_MAP_THREADS", "1"),
     ("VICTORY_TITLE_PRIORITIES", "0"),
     ("VICTORY_CARD_AWAKE", "1"),
-    ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_TABLE_TEMPLATES", "0"),
     ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
@@ -152,6 +147,10 @@ pub(super) struct Choices {
     pub dlss_fg: u8,
     /// Milliseconds, as `VICTORY_FRAME_INTERVAL_MS` takes them.
     pub cap: String,
+    /// Output resolution (`""` = stock 4K, `"native"` = primary monitor, or `"WxH"`).
+    pub output: String,
+    /// Enable the Hor+ ultrawide aspect-ratio patch (`VICTORY_ULTRAWIDE=1`).
+    pub ultrawide: bool,
     pub series_s: bool,
     pub borderless: bool,
     pub ray_tracing: bool,
@@ -174,18 +173,40 @@ pub(super) struct Choices {
     pub skip_intro: bool,
     /// Shaders translated and used pipelines warmed before each start.
     pub prepare: bool,
+    /// Active save profile name (`""` = built-in `"Default"` profile backed by
+    /// the existing `<data>/<TitleId>/saves` folder).
+    pub save_profile: String,
     /// `NAME=value` settings with `;` between them, over all others.
     pub extra: String,
 }
 
-pub(super) const PROFILES: [(&str, &str); 4] = [
+pub(super) const PROFILES: [(&str, &str); 5] = [
     ("off", "Game's own upscaler"),
     ("quality", "Quality (1440p to 4K)"),
     ("balanced", "Balanced (1270p to 4K)"),
     ("performance", "Performance (1080p to 4K)"),
+    ("ultra-performance", "Ultra Performance (720p to 4K)"),
 ];
 pub(super) const CAPS: [(&str, &str); 4] =
     [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
+/// Output resolution presets offered in the Graphics tab (`key`, `label`).
+/// Empty key (`""`) leaves the title at stock 4K (`3840x2160`) without patching
+/// `VICTORY_OUTPUT`; `"native"` resolves the primary monitor's exact size.
+pub(super) const OUTPUT_RESOLUTIONS: [(&str, &str); 13] = [
+    ("", "3840\u{00d7}2160 (4K \u{00b7} Default)"),
+    ("native", "Native (Monitor)"),
+    ("1280x720", "1280\u{00d7}720 (720p \u{00b7} 16:9)"),
+    ("1920x1080", "1920\u{00d7}1080 (1080p \u{00b7} 16:9)"),
+    ("2560x1440", "2560\u{00d7}1440 (1440p \u{00b7} 16:9)"),
+    ("1920x1200", "1920\u{00d7}1200 (16:10)"),
+    ("2560x1600", "2560\u{00d7}1600 (16:10)"),
+    ("2560x1080", "2560\u{00d7}1080 (21:9 Ultrawide)"),
+    ("3440x1440", "3440\u{00d7}1440 (21:9 Ultrawide)"),
+    ("3840x1600", "3840\u{00d7}1600 (21:9 Ultrawide)"),
+    ("3840x1080", "3840\u{00d7}1080 (32:9 Super UW)"),
+    ("5120x1440", "5120\u{00d7}1440 (32:9 Super UW)"),
+    ("5120x2160", "5120\u{00d7}2160 (21:9 5K2K)"),
+];
 pub(super) const INPLACE_MODES: [&str; 3] = ["Off", "Windows (1)", "Windows + Buffers (2)"];
 /// Saved keys and display labels for the CPU-scaled worker thread stepper.
 pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
@@ -229,6 +250,8 @@ impl Default for Choices {
             framegen_3: false,
             dlss_fg: 0,
             cap: CAPS[0].0.into(),
+            output: String::new(),
+            ultrawide: false,
             series_s: false,
             borderless: false,
             ray_tracing: false,
@@ -244,12 +267,54 @@ impl Default for Choices {
             log: true,
             skip_intro: false,
             prepare: false,
+            save_profile: String::new(),
             extra: String::new(),
         }
     }
 }
 
 impl Choices {
+    /// Resolved `(width, height)` output resolution for display & render-size estimates.
+    /// (Series S mode: the console's own 1920x1080 if none smaller is chosen.)
+    pub(super) fn effective_output(&self) -> (u32, u32) {
+        let (w, h) = self.chosen_output();
+        if self.series_s && (self.output.trim().is_empty() || w > 1920 || h > 1080) {
+            return (1920, 1080);
+        }
+        (w, h)
+    }
+
+    /// What the output preset `key` (of [`OUTPUT_RESOLUTIONS`]) is called in
+    /// Series S mode where it is not what a start gets there: the stock
+    /// entry, the monitor's own size and every size above 1920x1080 give
+    /// the console's own 1920x1080 ([`Self::effective_output`]). `None`:
+    /// the preset's usual name stands (always, outside Series S mode).
+    pub(super) fn series_s_output_label(&self, key: &str) -> Option<String> {
+        if !self.series_s {
+            return None;
+        }
+        let held = "1920\u{00d7}1080 on Series S";
+        let key = key.trim();
+        if key.is_empty() {
+            return Some("1920\u{00d7}1080 (Series S \u{00b7} Default)".to_owned());
+        }
+        if key.eq_ignore_ascii_case("native") {
+            let (w, h) = victory_loader::resolution::primary_monitor_size()?;
+            return (w > 1920 || h > 1080).then(|| format!("Native ({held})"));
+        }
+        let (w, h) = victory_loader::resolution::parse_output(key)?;
+        (w > 1920 || h > 1080).then(|| format!("{w}\u{00d7}{h} ({held})"))
+    }
+
+    /// The output resolution chosen, whatever the console mode.
+    fn chosen_output(&self) -> (u32, u32) {
+        let trimmed = self.output.trim();
+        if trimmed.eq_ignore_ascii_case("native") {
+            return victory_loader::resolution::primary_monitor_size().unwrap_or((3840, 2160));
+        }
+        victory_loader::resolution::parse_output(trimmed).unwrap_or((3840, 2160))
+    }
+
     /// Recommended defaults tailored to the detected GPU vendor: on NVIDIA
     /// adapters, NVIDIA compatibility mode is enabled by default alongside
     /// NVIDIA DLSS + DLSS Frame Generation (2x) and safe in-place settings.
@@ -324,6 +389,8 @@ impl Choices {
                 _ => 0,
             };
         }
+        c.output = own.get("output").cloned().unwrap_or_default();
+        c.ultrawide = on("ultrawide", c.ultrawide);
         c.series_s = on("series_s", c.series_s);
         c.borderless = on("borderless", c.borderless);
         c.ray_tracing = on("ray_tracing", c.ray_tracing);
@@ -336,6 +403,10 @@ impl Choices {
             Some(v) => v.is_nvidia(),
             None => on("nvidia", c.nvidia),
         };
+        if !c.nvidia {
+            c.dlss = false;
+            c.dlss_fg = 0;
+        }
         c.adapter = own.get("adapter").cloned().unwrap_or_default();
         if let Some(v) = own.get("inplace").and_then(|v| v.parse::<u8>().ok()) {
             c.inplace = v.min(2);
@@ -348,6 +419,7 @@ impl Choices {
         c.log = on("log", c.log);
         c.skip_intro = on("skip_intro", c.skip_intro);
         c.prepare = on("prepare", c.prepare);
+        c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
@@ -373,6 +445,8 @@ impl Choices {
             ("dlss", bit(self.dlss)),
             ("framegen_3", bit(self.framegen_3)),
             ("dlss_fg", dlss_fg.as_str()),
+            ("output", self.output.as_str()),
+            ("ultrawide", bit(self.ultrawide)),
             ("series_s", bit(self.series_s)),
             ("borderless", bit(self.borderless)),
             ("ray_tracing", bit(self.ray_tracing)),
@@ -388,6 +462,7 @@ impl Choices {
             ("log", bit(self.log)),
             ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
+            ("save_profile", self.save_profile.as_str()),
             ("extra", self.extra.as_str()),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
@@ -439,9 +514,9 @@ impl Choices {
             }
         }
         put(if self.nvidia { NVIDIA } else { NO_NVIDIA });
-        let fsr_on = self.fsr != 0 && !self.series_s;
-        let dlss_fg_on = self.framegen && fsr_on && self.dlss_fg >= 2;
-        let dlss_on = fsr_on && (self.dlss || dlss_fg_on);
+        let fsr_on = self.fsr != 0;
+        let dlss_fg_on = self.nvidia && self.framegen && fsr_on && self.dlss_fg >= 2;
+        let dlss_on = self.nvidia && fsr_on && (self.dlss || dlss_fg_on);
         let fsr_fg_on = self.framegen && fsr_on && !dlss_fg_on;
         put(if dlss_on { DLSS } else { NO_DLSS });
         if dlss_fg_on {
@@ -468,7 +543,7 @@ impl Choices {
             set(DRED, if self.fast { "faults" } else { "light" });
         }
         // (Named always, so what the menu saved for a next start does not
-        // go before what is chosen here. FSR/DLSS 4K is Series X only.)
+        // go before what is chosen here.)
         set("VICTORY_FSR_4K", if fsr_on { PROFILES[self.fsr].0 } else { "0" });
         set("VICTORY_FSR_VERSION", if self.fsr4 { "4" } else { "3" });
         if !fsr_fg_on {
@@ -483,7 +558,23 @@ impl Choices {
         if !self.adapter.trim().is_empty() {
             set("VICTORY_D3D12_ADAPTER", self.adapter.trim());
         }
+        if !victory_hle::profiles::is_default_name(&self.save_profile) {
+            set("VICTORY_SAVE_PROFILE", self.save_profile.trim());
+        }
+        let out_res = self.output.trim();
+        if !out_res.is_empty() && !out_res.eq_ignore_ascii_case("3840x2160") {
+            set("VICTORY_OUTPUT", out_res);
+        }
+        let (eff_w, eff_h) = self.effective_output();
+        if self.ultrawide || victory_loader::resolution::is_non_16_9(eff_w, eff_h) {
+            set("VICTORY_ULTRAWIDE", "1");
+        }
         set("VICTORY_FRAME_INTERVAL_MS", &self.cap);
+        // Series S mode at the console's own output size, whatever the
+        // settings a Series X run saved: larger ones do not start there.
+        if self.series_s && (eff_w, eff_h) != self.chosen_output() {
+            set("VICTORY_OUTPUT", "1920x1080");
+        }
         out.extend(extra(&self.extra));
         out
     }
@@ -546,6 +637,8 @@ mod tests {
             framegen_3: true,
             dlss_fg: 3,
             cap: "16.667".into(),
+            output: "3440x1440".into(),
+            ultrawide: true,
             series_s: true,
             borderless: true,
             ray_tracing: true,
@@ -561,6 +654,7 @@ mod tests {
             log: false,
             skip_intro: true,
             prepare: true,
+            save_profile: "Testing".into(),
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");
@@ -610,11 +704,14 @@ mod tests {
         let amd_saved_on = Choices::read_for("nvidia=1\n", "", Some(GpuVendor::Amd));
         assert!(!amd_saved_on.nvidia);
         assert_eq!(amd_saved_on.settings(false)["VICTORY_NVIDIA"], "0");
-        // AMD defaults keep NVIDIA mode and DLSS off.
-        let amd = Choices::read_for("", "", Some(GpuVendor::Amd));
+        // AMD defaults keep NVIDIA mode and DLSS off, and saved DLSS flags are cleared on AMD.
+        let amd = Choices::read_for("dlss=1\ndlss_fg=4\n", "fsr_profile=ultra-performance\n", Some(GpuVendor::Amd));
         assert!(!amd.nvidia && amd.fsr4 && !amd.dlss && amd.dlss_fg == 0 && !amd.framegen_3 && amd.inplace == 1);
+        assert_eq!(amd.fsr, 4);
+        assert_eq!(amd.settings(false)["VICTORY_FSR_4K"], "ultra-performance");
         assert_eq!(amd.settings(false)["VICTORY_NVIDIA"], "0");
         assert_eq!(amd.settings(false)["VICTORY_DLSS"], "0");
+        assert_eq!(amd.settings(false)["VICTORY_DLSS_FRAMEGEN"], "0");
     }
 
     #[test]
@@ -680,9 +777,18 @@ mod tests {
         assert!(!s.contains_key("VICTORY_SKIP_BINK"));
         let skipped = Choices { skip_intro: true, ..Choices::default() }.settings(false);
         assert_eq!(skipped["VICTORY_SKIP_BINK"], "intro");
-        // Series S mode forces FSR 4K and frame generation off (FSR 4K is Series X only).
+        // Series S mode keeps the PC upscaler and frame generation, at the console's own output size.
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
-        assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));
+        assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("quality", "1"));
+        assert_eq!(ss["VICTORY_OUTPUT"], "1920x1080");
+        // (And the output list says so for the entries that do not stand there.)
+        let s_mode = Choices { series_s: true, ..Choices::default() };
+        assert_eq!(s_mode.series_s_output_label("").as_deref(), Some("1920\u{00d7}1080 (Series S \u{00b7} Default)"));
+        assert_eq!(s_mode.series_s_output_label("2560x1440").as_deref(), Some("2560\u{00d7}1440 (1920\u{00d7}1080 on Series S)"));
+        assert_eq!(s_mode.series_s_output_label("1280x720"), None);
+        assert_eq!(s_mode.series_s_output_label("1920x1080"), None);
+        assert_eq!(Choices::default().series_s_output_label("2560x1440"), None);
+        assert!(!Choices::default().settings(false).contains_key("VICTORY_OUTPUT"));
         // Frame generation needs the upscaler.
         let s = Choices { framegen: true, ..Choices::default() }.settings(true);
         assert_eq!((s["VICTORY_FSR_4K"].as_str(), s["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));

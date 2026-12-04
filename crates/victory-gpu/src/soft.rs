@@ -202,8 +202,8 @@ static WAITING: Bits = Bits::new();
 /// making the answers of the guards and the stamps into one ([`merge`], an
 /// ordered map of both, made and taken apart each time) took 4.8 ms more.
 /// Only "no" is answered without the lock: "yes" goes on as before.
-fn bits_first() -> bool {
-    crate::toggled!("VICTORY_SOFT_BITS")
+const fn bits_first() -> bool {
+    true
 }
 
 /// Ranges of more pages than this are not looked at by the bits (the whole
@@ -693,6 +693,13 @@ pub fn soft_told() -> bool {
 /// many writes are under way, and their bits.
 static COMING: std::sync::Mutex<std::collections::BTreeMap<usize, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 static COMING_BITS: Bits = Bits::new();
+/// Monotonic counter incremented on every [`title_memory_coming`] call so
+/// texture readers can detect a DirectStorage write that started and finished
+/// during a read without taking a lock on the common path.
+static COMING_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Recent `(first_page, last_page, seq)` spans started by [`title_memory_coming`].
+static COMING_RECENT: std::sync::Mutex<([(usize, usize, u64); 64], usize)> =
+    std::sync::Mutex::new(([(0, 0, 0); 64], 0));
 
 /// Bytes are being written into title memory until this goes
 /// ([`title_memory_coming`]).
@@ -710,11 +717,20 @@ pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
         .filter(|r| r.1 > 0)
         .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
         .collect();
-    let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
-    for &(first, last) in &ranges {
-        for page in first..last {
-            *coming.entry(page).or_default() += 1;
-            COMING_BITS.set(page, true);
+    if !ranges.is_empty() {
+        let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
+        for &(first, last) in &ranges {
+            for page in first..last {
+                *coming.entry(page).or_default() += 1;
+                COMING_BITS.set(page, true);
+            }
+        }
+        let seq = COMING_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        for &(first, last) in &ranges {
+            let slot = recent.1;
+            recent.0[slot] = (first, last, seq);
+            recent.1 = (slot + 1) & 63;
         }
     }
     Coming(ranges)
@@ -742,6 +758,29 @@ pub(crate) fn coming(start: usize, end: usize) -> bool {
     COMING_BITS.any_in(start / PAGE, end.div_ceil(PAGE))
 }
 
+/// Snapshot of [`COMING_SEQ`] before reading title memory for a texture upload.
+pub(crate) fn coming_seq() -> u64 {
+    COMING_SEQ.load(Ordering::Acquire)
+}
+
+/// Whether bytes are currently coming into `[start, end)` or began coming into
+/// any page of `[start, end)` after `before` ([`coming_seq`]).
+pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if COMING_BITS.any_in(first, last) {
+        return true;
+    }
+    let now = COMING_SEQ.load(Ordering::Acquire);
+    if now == before {
+        return false;
+    }
+    if now.saturating_sub(before) > 64 {
+        return true;
+    }
+    let recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent.0.iter().any(|&(f, l, seq)| seq > before && f < last && l > first)
+}
+
 /// Since the start: uploads of textures that read their memory while bytes
 /// were coming into pages of it, and looks of the texture pass that waited for
 /// that (`VICTORY_COMING_WAITS`).
@@ -761,16 +800,11 @@ pub(crate) fn read_coming(at: usize, len: usize) {
     }
 }
 
-/// Whether the texture pass leaves a texture whose memory bytes are coming into
-/// for a later look, half a second at most, as one not all mapped
-/// (`VICTORY_COMING_WAITS=1`; off).
+/// Whether the texture pass and upload refresh defer a texture whose memory
+/// bytes are actively coming in from DirectStorage (`VICTORY_COMING_WAITS`;
+/// on by default, `0` turns it off).
 pub(crate) fn coming_waits() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_COMING_WAITS") {
-        return on;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_COMING_WAITS"))
+    crate::toggled!("VICTORY_COMING_WAITS")
 }
 
 /// A fault had the runtime map `[at, at + len)` (whole pages), a view of
@@ -1038,6 +1072,65 @@ fn guard_views(start: usize, end: usize, told: bool) {
     }
     note_stamped(&open, Seen::Open);
     settle(&waiting, |page| open.contains(&page));
+}
+
+/// Bulk version of [`guard_views`] (`told = true`) over many `[start, end)`
+/// spans at once (called from `Batch::refresh_spans` before fanning out to
+/// refresh workers): merges touching spans, collects waiting pages once, and
+/// issues ONE coalesced `watch::guard_soft_aliases_ranges` call so contiguous
+/// 64 KiB page-pool blocks share a single `VirtualProtect` TLB shootdown and
+/// refresh workers do not race for `BUSY` claims on overlapping pool blocks.
+pub(crate) fn guard_views_ranges(ranges: &[(usize, usize)]) {
+    if !ANY.load(Ordering::Acquire) || ranges.is_empty() || every_time() {
+        return;
+    }
+    let mut page_ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(s, e)| s < e)
+        .map(|&(s, e)| (s / PAGE, e.div_ceil(PAGE)))
+        .collect();
+    if page_ranges.is_empty() {
+        return;
+    }
+    page_ranges.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..page_ranges.len() {
+        if page_ranges[r].0 <= page_ranges[w].1 {
+            page_ranges[w].1 = page_ranges[w].1.max(page_ranges[r].1);
+        } else {
+            w += 1;
+            page_ranges[w] = page_ranges[r];
+        }
+    }
+    page_ranges.truncate(w + 1);
+
+    // (Before the views are guarded: see [`waiting`].)
+    let mut waiting_all = Vec::new();
+    for &(first, last) in &page_ranges {
+        waiting_all.extend(waiting(first, last));
+    }
+    let (mut done, mut open) = (Vec::new(), Vec::new());
+    for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges(ranges) {
+        if opened {
+            done.push(page / PAGE);
+        }
+        if !covered {
+            open.push(page / PAGE);
+        }
+    }
+    done.sort_unstable();
+    done.dedup();
+    open.sort_unstable();
+    open.dedup();
+    let guarded_by_another: Vec<usize> = waiting_all
+        .iter()
+        .map(|w| w.0)
+        .filter(|page| SOFT.get(*page) && done.binary_search(page).is_err() && open.binary_search(page).is_err())
+        .collect();
+    note(&guarded_by_another, Seen::Done);
+    note_stamped(&done, Seen::Done);
+    note_stamped(&open, Seen::Open);
+    settle(&waiting_all, |page| open.binary_search(&page).is_ok());
 }
 
 /// Before an answer about `[start, end)` ([`writes`], [`before_merge`]):
@@ -2799,5 +2892,27 @@ mod tests {
             CloseHandle(section);
             VirtualFree(heap as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn coming_since_catches_in_flight_and_completed_overlapping_writes() {
+        let base = 0x7_0000_0000usize;
+        let other = 0x7_1000_0000usize;
+        let before = coming_seq();
+        assert!(!coming_since(base, base + PAGE, before));
+
+        // Overlapping write that starts and finishes before `coming_since` checks.
+        let guard = title_memory_coming(&[(base, PAGE)]);
+        assert!(coming(base, base + PAGE));
+        assert!(coming_since(base, base + PAGE, before));
+        assert!(!coming_since(other, other + PAGE, before));
+        drop(guard);
+
+        assert!(!coming(base, base + PAGE));
+        assert!(coming_since(base, base + PAGE, before), "must catch write that finished during read");
+        assert!(!coming_since(other, other + PAGE, before), "unrelated range must not false-trigger");
+
+        let after = coming_seq();
+        assert!(!coming_since(base, base + PAGE, after));
     }
 }

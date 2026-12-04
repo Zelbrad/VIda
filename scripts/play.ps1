@@ -11,8 +11,8 @@
 #               only (frame generation: -FrameGen). The DLL's folder: [paths].fidelityfx_dir in victory.toml or
 #               VICTORY_FIDELITYFX_DIR. The log names the version ("selected PC upscaler"), the sizes at the first
 #               upscaling; the menu's Stats tab (F1) shows it under Upscaler.
-# -Fsr4K        the same profiles; -FsrVersion 3 (the default: FSR 3.1) or 4 (FSR 4.1.2 where AMD's SDK offers it
-#               for the card, FSR 3.1 otherwise). -Fsr3 <profile> is -Fsr4K <profile> -FsrVersion 3.
+# -Fsr4K        the same profiles; -FsrVersion 4 (the default: FSR 4.1.2 where AMD's SDK offers it for the card,
+#               FSR 3.1 otherwise, said in the log) or 3 (FSR 3.1). -Fsr3 <profile> is -Fsr4K <profile> -FsrVersion 3.
 # -Dlss         NVIDIA DLSS Super Resolution (quality/balanced/performance -> 4K) via Streamline SDK DLLs in
 #               bin\streamline (or VICTORY_STREAMLINE_DIR / [paths].streamline_dir). Falls back to FSR 3.1 if
 #               not on an NVIDIA RTX GPU.
@@ -130,7 +130,12 @@
 #               translator change, so the processes do not each translate the shaders they need.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # -Console      series-x (the default) or series-s: the console model the title sees. It picks its
-#               resolution and memory budgets by it.
+#               resolution and memory budgets by it. With -Fsr3/-Fsr4K (and -FrameGen) on series-s the PC
+#               upscaler replaces the console's own FidelityFX and the output is the console's own,
+#               1920x1080 (quality 1280x720, balanced 1129x635 or performance 960x540 in). Series S mode
+#               takes no larger output: -More @{VICTORY_OUTPUT='2560x1440'} or '3840x2160' is refused with a
+#               message (the title dies while starting with them); '1664x936' and '1280x720' are taken, and
+#               'native' on a larger monitor gives 1920x1080.
 # -Victory      another victory.exe to run with these same settings (an older build, to compare)
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -140,7 +145,7 @@ param(
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr3,
-    [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '3',
+    [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '4',
     [ValidateSet('quality', 'balanced', 'performance')][string]$Dlss,
     [switch]$FrameGen,
     [switch]$DlssFrameGen,
@@ -204,10 +209,10 @@ if (-not $Nvidia -and -not $NoNvidia) {
 if ($NoNvidia) { $Nvidia = $false }
 if (-not $Warm -and -not $Shaders -and -not $Exe) { Write-Host "-Exe <path of your own copy's executable> is needed (or -Warm, -Shaders)."; exit 1 }
 $settings = @{
-    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
-    VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'
+    VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
+    VICTORY_AMBIENT = '0.8'
     # A workaround, not a fix: trees and props vanish for a frame in some sessions, and a run without table
     # templates (tables made slot by slot, as before them) showed none of it. Not shown to be the cause: runs
     # with them showed none either. Costs the translating threads time. -More @{VICTORY_TABLE_TEMPLATES='1'}: on.

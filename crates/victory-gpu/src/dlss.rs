@@ -726,14 +726,15 @@ pub fn parse_dlss_preset(val: Option<&str>) -> u32 {
     }
 }
 
-/// Converts FFX quality mode (1 = Quality, 2 = Balanced, 3 = Performance, 0 = DLAA)
-/// into Streamline's `DLSSMode` discriminant.
+/// Converts FFX quality mode (0 = DLAA, 1 = Quality, 2 = Balanced,
+/// 3 = Performance, 4 = Ultra Performance) into Streamline's `DLSSMode`.
 pub fn dlss_mode_for(quality_mode: u8) -> u32 {
     match quality_mode {
         0 => ffi::DLSS_MODE_DLAA,
         1 => ffi::DLSS_MODE_MAX_QUALITY,
         2 => ffi::DLSS_MODE_BALANCED,
         3 => ffi::DLSS_MODE_MAX_PERFORMANCE,
+        4 => ffi::DLSS_MODE_ULTRA_PERFORMANCE,
         _ => ffi::DLSS_MODE_MAX_QUALITY,
     }
 }
@@ -765,12 +766,7 @@ pub fn find_streamline_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         std::env::var_os("LOCALAPPDATA")
             .map(|l| PathBuf::from(l).join("revictory").join("streamline")),
     ];
-    for dir in candidates.into_iter().flatten() {
-        if dir.join(INTERPOSER_DLL).is_file() {
-            return Some(dir);
-        }
-    }
-    None
+    candidates.into_iter().flatten().find(|dir| dir.join(INTERPOSER_DLL).is_file())
 }
 
 /// Whether NVIDIA Streamline DLSS Super Resolution initialized and is supported.
@@ -984,22 +980,22 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
             tracing::warn!("sl.interposer.dll is missing slInit");
             return None;
         };
-        let Some(shutdown) = proc_addr::<ffi::SlShutdown>(module, b"slShutdown\0") else { return None };
-        let Some(is_supported) = proc_addr::<ffi::SlIsFeatureSupported>(module, b"slIsFeatureSupported\0") else { return None };
-        let Some(evaluate) = proc_addr::<ffi::SlEvaluateFeature>(module, b"slEvaluateFeature\0") else { return None };
+        let shutdown = proc_addr::<ffi::SlShutdown>(module, b"slShutdown\0")?;
+        let is_supported = proc_addr::<ffi::SlIsFeatureSupported>(module, b"slIsFeatureSupported\0")?;
+        let evaluate = proc_addr::<ffi::SlEvaluateFeature>(module, b"slEvaluateFeature\0")?;
         let set_tag_for_frame = proc_addr::<ffi::SlSetTagForFrame>(module, b"slSetTagForFrame\0");
         let set_tag = proc_addr::<ffi::SlSetTag>(module, b"slSetTag\0");
         if set_tag_for_frame.is_none() && set_tag.is_none() {
             tracing::warn!("sl.interposer.dll has neither slSetTagForFrame nor slSetTag");
             return None;
         }
-        let Some(set_constants) = proc_addr::<ffi::SlSetConstants>(module, b"slSetConstants\0") else { return None };
+        let set_constants = proc_addr::<ffi::SlSetConstants>(module, b"slSetConstants\0")?;
         let get_feature_version = proc_addr::<ffi::SlGetFeatureVersion>(module, b"slGetFeatureVersion\0");
-        let Some(upgrade_interface) = proc_addr::<ffi::SlUpgradeInterface>(module, b"slUpgradeInterface\0") else { return None };
+        let upgrade_interface = proc_addr::<ffi::SlUpgradeInterface>(module, b"slUpgradeInterface\0")?;
         let get_native_interface = proc_addr::<ffi::SlGetNativeInterface>(module, b"slGetNativeInterface\0");
-        let Some(get_feature_function) = proc_addr::<ffi::SlGetFeatureFunction>(module, b"slGetFeatureFunction\0") else { return None };
-        let Some(get_new_frame_token) = proc_addr::<ffi::SlGetNewFrameToken>(module, b"slGetNewFrameToken\0") else { return None };
-        let Some(set_d3d_device) = proc_addr::<ffi::SlSetD3DDevice>(module, b"slSetD3DDevice\0") else { return None };
+        let get_feature_function = proc_addr::<ffi::SlGetFeatureFunction>(module, b"slGetFeatureFunction\0")?;
+        let get_new_frame_token = proc_addr::<ffi::SlGetNewFrameToken>(module, b"slGetNewFrameToken\0")?;
+        let set_d3d_device = proc_addr::<ffi::SlSetD3DDevice>(module, b"slSetD3DDevice\0")?;
         (
             init,
             shutdown,
@@ -1237,7 +1233,7 @@ pub(crate) fn perspective_matrices(
     far: f32,
     depth_inverted: bool,
 ) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
-    let fov = if fov_y.is_finite() && fov_y > 0.05 && fov_y < 3.0 { fov_y } else { 1.047_197_6 };
+    let fov = if fov_y.is_finite() && fov_y > 0.05 && fov_y < 3.0 { fov_y } else { std::f32::consts::FRAC_PI_3 };
     let asp = if aspect.is_finite() && aspect > 0.1 { aspect } else { 16.0 / 9.0 };
     let n = if near.is_finite() && near > 1e-4 { near } else { 0.1 };
     let f = if far.is_finite() && far > n + 1e-3 { far } else { 10_000.0 };
@@ -1361,7 +1357,7 @@ pub fn evaluate_dlss(list: &crate::external::Recording<'_>, inputs: &DlssDispatc
         camera_fwd: [0.0, 0.0, 1.0],
         camera_near: near,
         camera_far: if far > near { far } else { near + 10_000.0 },
-        camera_fov: if inputs.fov > 0.05 { inputs.fov } else { 1.047_197_6 },
+        camera_fov: if inputs.fov > 0.05 { inputs.fov } else { std::f32::consts::FRAC_PI_3 },
         camera_aspect_ratio: aspect,
         motion_vectors_invalid_value: ffi::INVALID_FLOAT,
         depth_inverted: if depth_inverted { ffi::BOOL_TRUE } else { ffi::BOOL_FALSE },
@@ -1988,7 +1984,12 @@ impl DlssSwap {
 
     /// Copies the captured HUD-less texture into a backbuffer-sized texture kept
     /// in `Swap::OVERLAY_STATE` so DLSS-G can read it at `Present` without racing
-    /// the next frame's `capture_hudless`.
+    /// the next frame's `capture_hudless`. `base`: the base display plane
+    /// and its state where the presenter composed two planes (Series S: the
+    /// title's UI is on a plane of its own, so the base plane is the picture
+    /// without it and no capture is ever taken), as for FidelityFX
+    /// ([`crate::framegen::Swap::hudless`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn hudless_buffer(
         &mut self,
         host: &crate::host::Host,
@@ -1997,11 +1998,33 @@ impl DlssSwap {
         at: Option<(u32, u32)>,
         buffer: (u32, u32),
         format: DXGI_FORMAT,
+        base: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>,
     ) -> Option<ID3D12Resource> {
-        let (src, src_size, src_fmt) = crate::framegen::take_hudless_resource()?;
-        if src_size != picture || (at.is_none() && picture != buffer) || src_fmt != format {
-            return None;
-        }
+        let fits = |size: (u32, u32), of: DXGI_FORMAT| {
+            size == picture && (at.is_some() || picture == buffer) && of == format
+        };
+        let base = base.filter(|(t, _)| {
+            // SAFETY: a plain query of a live texture.
+            let d = unsafe { t.GetDesc() };
+            let fit = fits((d.Width as u32, d.Height), d.Format);
+            if !fit {
+                once!(info, size = ?(d.Width, d.Height), plane_format = d.Format.0, buffer_format = format.0, ?picture, "DLSS frame generation: the base display plane does not fit as the HUD-less picture");
+            }
+            fit && crate::framegen::hudless_on()
+        });
+        let (src, from_state) = match base {
+            Some((t, state)) => {
+                once!(info, ?picture, "DLSS frame generation: the HUD-less picture is the base display plane (the UI is on the overlay plane)");
+                (t.clone(), state)
+            }
+            None => {
+                let (src, src_size, src_fmt) = crate::framegen::take_hudless_resource()?;
+                if !fits(src_size, src_fmt) {
+                    return None;
+                }
+                (src, D3D12_RESOURCE_STATE_COMMON)
+            }
+        };
         let read_state = crate::framegen::Swap::OVERLAY_STATE;
         if !self.hudless_full.as_ref().is_some_and(|(_, s, f)| *s == buffer && *f == format) {
             self.hudless_full = None;
@@ -2041,14 +2064,16 @@ impl DlssSwap {
         copy.keep(&src);
         copy.keep(&dst);
         let l = &copy.list;
-        // SAFETY: `copy` is an open list; `src` is kept in COMMON between frames
-        // and `dst` is kept in `read_state`.
+        // SAFETY: `copy` is an open list; `src` is in `from_state` (the capture
+        // is kept in COMMON between frames) and `dst` is kept in `read_state`.
         unsafe {
-            l.ResourceBarrier(&[crate::host::transition(
-                &src,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            if from_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                l.ResourceBarrier(&[crate::host::transition(
+                    &src,
+                    from_state,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
             match at {
                 Some((dx, dy)) => {
                     l.ResourceBarrier(&[crate::host::transition(
@@ -2087,14 +2112,14 @@ impl DlssSwap {
                     l.CopyResource(&dst, &src);
                 }
             }
-            l.ResourceBarrier(&[
-                crate::host::transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, read_state),
-                crate::host::transition(
+            l.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, read_state)]);
+            if from_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                l.ResourceBarrier(&[crate::host::transition(
                     &src,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                ),
-            ]);
+                    from_state,
+                )]);
+            }
         }
         Some(dst)
     }
@@ -2196,6 +2221,7 @@ mod tests {
         assert_eq!(dlss_mode_for(1), ffi::DLSS_MODE_MAX_QUALITY);
         assert_eq!(dlss_mode_for(2), ffi::DLSS_MODE_BALANCED);
         assert_eq!(dlss_mode_for(3), ffi::DLSS_MODE_MAX_PERFORMANCE);
+        assert_eq!(dlss_mode_for(4), ffi::DLSS_MODE_ULTRA_PERFORMANCE);
         assert_eq!(parse_fg_multiplier(None), 2);
         assert_eq!(parse_fg_multiplier(Some("2")), 2);
         assert_eq!(parse_fg_multiplier(Some("3x")), 3);

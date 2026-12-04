@@ -4,8 +4,10 @@
 //! each of these is this same executable with the arguments
 //! `scripts/play.ps1` gives it.
 
+mod agility;
 mod choices;
 mod pagefile;
+mod profile_dialog;
 mod window;
 
 use std::collections::BTreeMap;
@@ -291,23 +293,71 @@ fn read(name: &str) -> String {
     home().ok().and_then(|h| std::fs::read_to_string(h.join(name)).ok()).unwrap_or_default()
 }
 
-/// AMD's DLLs (MIT licence, as in `bin/fidelityfx-2.4.0`), so that the
-/// executable alone is enough.
-const FIDELITYFX: [(&str, &[u8]); 4] = [
-    ("LICENSE.txt", include_bytes!("../../../bin/fidelityfx-2.4.0/LICENSE.txt")),
-    (
-        "amd_fidelityfx_loader_dx12.dll",
-        include_bytes!("../../../bin/fidelityfx-2.4.0/amd_fidelityfx_loader_dx12.dll"),
-    ),
-    (
-        "amd_fidelityfx_upscaler_dx12.dll",
-        include_bytes!("../../../bin/fidelityfx-2.4.0/amd_fidelityfx_upscaler_dx12.dll"),
-    ),
-    (
-        "amd_fidelityfx_framegeneration_dx12.dll",
-        include_bytes!("../../../bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll"),
-    ),
-];
+// AMD's FidelityFX DLLs (MIT licence, `bin/fidelityfx-2.4.0`) and NVIDIA's
+// Streamline / DLSS DLLs (`bin/streamline`), zlib-compressed at build time in
+// `build.rs` so the standalone executable stays compact while working out of
+// the box on both AMD and NVIDIA GPUs.
+include!(concat!(env!("OUT_DIR"), "/bundled_dlls.rs"));
+
+fn decompress_bundled(file: &BundledFile) -> Result<Vec<u8>> {
+    let mut state = zlib_rs::Inflate::new(true, 15);
+    let mut out = vec![0u8; file.raw_len];
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        let status = state
+            .decompress(
+                &file.compressed[in_pos..],
+                &mut out[out_pos..],
+                zlib_rs::InflateFlush::NoFlush,
+            )
+            .map_err(|rc| anyhow::anyhow!("zlib error {rc:?} decompressing {}", file.name))?;
+        let next_in = state.total_in() as usize;
+        let next_out = state.total_out() as usize;
+        match status {
+            zlib_rs::Status::StreamEnd => {
+                anyhow::ensure!(
+                    next_out == file.raw_len,
+                    "size mismatch decompressing {}: got {next_out}, expected {}",
+                    file.name,
+                    file.raw_len
+                );
+                break;
+            }
+            zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
+                in_pos = next_in;
+                out_pos = next_out;
+            }
+            other => {
+                anyhow::bail!("unexpected zlib status {other:?} decompressing {}", file.name);
+            }
+        }
+    }
+    anyhow::ensure!(
+        *blake3::hash(&out).as_bytes() == file.hash,
+        "checksum mismatch after decompressing {}",
+        file.name
+    );
+    Ok(out)
+}
+
+fn extract_bundled(own: &Path, files: &[BundledFile]) -> Result<()> {
+    std::fs::create_dir_all(own)?;
+    for file in files {
+        let path = own.join(file.name);
+        let up_to_date = std::fs::metadata(&path)
+            .is_ok_and(|m| m.len() == file.raw_len as u64)
+            && std::fs::read(&path).is_ok_and(|there| *blake3::hash(&there).as_bytes() == file.hash);
+        if up_to_date {
+            continue;
+        }
+        let bytes = decompress_bundled(file)?;
+        let fresh = own.join(format!("{}.new", file.name));
+        std::fs::write(&fresh, &bytes).with_context(|| format!("writing {}", fresh.display()))?;
+        std::fs::rename(&fresh, &path).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
+}
 
 /// The folder of AMD's DLLs: one named in the environment, a `fidelityfx`
 /// folder next to us, or our own copies, written out where they are not yet.
@@ -316,36 +366,13 @@ fn fidelityfx(home: &Path) -> Result<PathBuf> {
         return Ok(named.into());
     }
     let beside = here().join("fidelityfx");
-    if beside.join(FIDELITYFX[2].0).is_file() {
+    if beside.join(FIDELITYFX[2].name).is_file() {
         return Ok(beside);
     }
     let own = home.join("fidelityfx-2.4.0");
-    std::fs::create_dir_all(&own)?;
-    for (name, bytes) in FIDELITYFX {
-        let path = own.join(name);
-        if std::fs::read(&path).is_ok_and(|there| there == bytes) {
-            continue;
-        }
-        let fresh = own.join(format!("{name}.new"));
-        std::fs::write(&fresh, bytes).with_context(|| format!("writing {}", fresh.display()))?;
-        std::fs::rename(&fresh, &path).with_context(|| format!("writing {}", path.display()))?;
-    }
+    extract_bundled(&own, &FIDELITYFX)?;
     Ok(own)
 }
-
-/// NVIDIA's Streamline SDK 2.14.1 + NGX DLSS / DLSS-G DLLs (as in
-/// `bin/streamline`), embedded so the standalone executable can run DLSS Super
-/// Resolution and DLSS Frame Generation out of the box on NVIDIA RTX GPUs.
-const STREAMLINE: [(&str, &[u8]); 8] = [
-    ("sl.interposer.dll", include_bytes!("../../../bin/streamline/sl.interposer.dll")),
-    ("sl.common.dll", include_bytes!("../../../bin/streamline/sl.common.dll")),
-    ("sl.dlss.dll", include_bytes!("../../../bin/streamline/sl.dlss.dll")),
-    ("sl.dlss_g.dll", include_bytes!("../../../bin/streamline/sl.dlss_g.dll")),
-    ("sl.pcl.dll", include_bytes!("../../../bin/streamline/sl.pcl.dll")),
-    ("sl.reflex.dll", include_bytes!("../../../bin/streamline/sl.reflex.dll")),
-    ("nvngx_dlss.dll", include_bytes!("../../../bin/streamline/nvngx_dlss.dll")),
-    ("nvngx_dlssg.dll", include_bytes!("../../../bin/streamline/nvngx_dlssg.dll")),
-];
 
 /// The folder of NVIDIA's Streamline DLLs: one named in the environment,
 /// `streamline/` next to `victory.exe`, `bin/streamline` in a repo checkout,
@@ -355,24 +382,15 @@ fn streamline(home: &Path) -> Result<PathBuf> {
         return Ok(named.into());
     }
     let beside = here().join("streamline");
-    if beside.join(STREAMLINE[0].0).is_file() {
+    if beside.join(STREAMLINE[0].name).is_file() {
         return Ok(beside);
     }
     let repo = PathBuf::from("bin").join("streamline");
-    if repo.join(STREAMLINE[0].0).is_file() {
+    if repo.join(STREAMLINE[0].name).is_file() {
         return Ok(std::path::absolute(&repo).unwrap_or(repo));
     }
     let own = home.join("streamline");
-    std::fs::create_dir_all(&own)?;
-    for (name, bytes) in STREAMLINE {
-        let path = own.join(name);
-        if std::fs::read(&path).is_ok_and(|there| there == bytes) {
-            continue;
-        }
-        let fresh = own.join(format!("{name}.new"));
-        std::fs::write(&fresh, bytes).with_context(|| format!("writing {}", fresh.display()))?;
-        std::fs::rename(&fresh, &path).with_context(|| format!("writing {}", path.display()))?;
-    }
+    extract_bundled(&own, &STREAMLINE)?;
     Ok(own)
 }
 
@@ -433,7 +451,38 @@ fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u
     if c.log && job == Job::Play {
         put("VICTORY_LOG_FILE", home.join("logs").join(format!("play-{stamp}.log")).to_string_lossy().into_owned());
     }
+    if job != Job::Play {
+        env.remove("VICTORY_SAVE_PROFILE");
+        env.remove("VICTORY_OUTPUT");
+        env.remove("VICTORY_ULTRAWIDE");
+    }
     Ok(env)
+}
+
+/// Resolves the title's data folder (`<data_dir>/<TitleId:08X>`) and lists all
+/// save profiles (with `"Default"` always first, backed by legacy `saves/`).
+pub(super) fn load_save_profiles(exe: &str) -> (Option<PathBuf>, Vec<victory_hle::profiles::ProfileInfo>) {
+    let data_dir = victory_core::Config::load()
+        .map(|cfg| cfg.data_dir)
+        .or_else(|_| home().map(|h| h.join("data")));
+    let Ok(data_dir) = data_dir else {
+        return (None, Vec::new());
+    };
+    let game_exe = (!exe.trim().is_empty()).then(|| Path::new(exe.trim()));
+    let title_dir = victory_hle::profiles::resolve_title_data_dir(&data_dir, game_exe);
+    let profiles = match &title_dir {
+        Some(dir) => victory_hle::profiles::list(dir),
+        None => vec![victory_hle::profiles::ProfileInfo {
+            name: victory_hle::profiles::DEFAULT_NAME.to_owned(),
+            gamertag: victory_hle::profiles::DEFAULT_GAMERTAG.to_owned(),
+            is_default: true,
+            saves_dir: data_dir.join("saves"),
+            bytes: 0,
+            files: 0,
+            modified_secs: None,
+        }],
+    };
+    (title_dir, profiles)
 }
 
 /// Quotes one Windows command-line argument per `CommandLineToArgvW` rules.
@@ -604,6 +653,7 @@ impl Drop for JobGuard {
 /// Runs a headless shader-translation or pipeline-warming child process with
 /// piped output, streaming live `PROGRESS` lines into the launcher UI while
 /// mirroring normal output into `launcher-output.txt`.
+#[allow(clippy::too_many_arguments)] // the job's own settings, passed as they came
 fn run_with_progress(
     job: Job,
     step: usize,
@@ -884,5 +934,27 @@ mod tests {
         let w = parse_progress("PROGRESS warm 1280 2000 420 860 75", Job::Warm, 2, 2).unwrap();
         assert_eq!((w.done, w.total), (1280, 2000));
         assert!(w.detail.contains("1,280 / 2,000") && w.detail.contains("420 cached") && w.detail.contains("1m 15s"));
+    }
+
+    #[test]
+    fn bundled_dlls_decompress_and_match_checksums() {
+        let mut raw_total = 0usize;
+        let mut comp_total = 0usize;
+        for f in FIDELITYFX.iter().chain(STREAMLINE.iter()) {
+            let out = decompress_bundled(f).expect("decompress bundled DLL");
+            assert_eq!(out.len(), f.raw_len, "{}", f.name);
+            assert_eq!(*blake3::hash(&out).as_bytes(), f.hash, "{}", f.name);
+            raw_total += f.raw_len;
+            comp_total += f.compressed.len();
+        }
+        assert!(comp_total < raw_total, "expected zlib compression savings: {comp_total} vs {raw_total}");
+        let dir = tempfile::tempdir().unwrap();
+        extract_bundled(dir.path(), &FIDELITYFX[..1]).unwrap();
+        // Second call hits the size+hash fast-path without re-extracting.
+        extract_bundled(dir.path(), &FIDELITYFX[..1]).unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.path().join(FIDELITYFX[0].name)).unwrap().len(),
+            FIDELITYFX[0].raw_len as u64
+        );
     }
 }
