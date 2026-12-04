@@ -39,6 +39,8 @@ pub mod xgamesave;
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;
+#[cfg(windows)]
+pub mod xboxbvh;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
@@ -77,6 +79,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
+    }
+    #[cfg(windows)]
+    if victory_gpu::hwrt::requested() {
+        all.push(xboxbvh::module());
     }
     all
 }

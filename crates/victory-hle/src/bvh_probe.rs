@@ -223,10 +223,16 @@ fn answer_sizes(this: usize, d: &BatchedDesc2, geometries: &[GeometryDesc]) {
 /// Whether the probe is on (`VICTORY_BVH_PROBE`, see the module).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_BVH_PROBE").as_deref().map(str::trim) {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => std::env::var("VICTORY_BVH_BUILDER").is_ok_and(|v| v.trim() == "1"),
+    *ON.get_or_init(|| {
+        #[cfg(windows)]
+        if victory_gpu::hwrt::requested() {
+            return false;
+        }
+        match std::env::var("VICTORY_BVH_PROBE").as_deref().map(str::trim) {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => std::env::var("VICTORY_BVH_BUILDER").is_ok_and(|v| v.trim() == "1"),
+        }
     })
 }
 

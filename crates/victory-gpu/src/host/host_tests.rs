@@ -91,6 +91,15 @@ mod spare {
         assert_eq!(super::list_upload_limit(true), super::LIST_UPLOAD_MOST_LIMITED);
         assert!(super::list_upload_limit(true) > 0);
         assert!(super::list_upload_limit(true) < super::list_upload_limit(false));
+
+        assert_eq!(super::plane_upload_bucket(1), 4096);
+        assert_eq!(super::plane_upload_bucket(13_472), 16_384);
+        assert_eq!(super::plane_upload_bucket(47_120), 65_536);
+        assert_eq!(super::plane_upload_bucket(65_536), 65_536);
+        assert_eq!(super::plane_upload_bucket(3_218_416), 4 << 20);
+        assert_eq!(super::plane_upload_bucket(16 << 20), 16 << 20);
+        assert_eq!(super::plane_upload_bucket((16 << 20) + 1), (16 << 20) + 1);
+        assert_eq!(super::plane_upload_limit(true), super::PLANE_UPLOAD_MOST_LIMITED);
     }
 }
 

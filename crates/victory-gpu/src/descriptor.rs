@@ -133,6 +133,27 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Re-points every shader-visible heap slot referencing console TLAS `console_va`
+/// to the newly built/grown host structure at `host_va`.
+#[cfg(windows)]
+pub(crate) fn refresh_tlas_views(
+    console_va: u64,
+    host_va: u64,
+    kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // the write lock on `SHADER_HEAPS`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.refresh_tlas(console_va, host_va, kept);
+        }
+    }
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.

@@ -350,6 +350,71 @@ pub(super) fn trim_spare_chunks() {
         };
         drop(freed_up);
     }
+    let freed_plane = {
+        let mut spare = PLANE_UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    drop(freed_plane);
+}
+
+/// Dedicated power-of-2 bucketed upload pool for [`HostList::plane_upload`]
+/// (used by `crate::hwrt` for BLAS staging chunks and TLAS remap tables).
+/// Kept separate from [`SPARE`] so odd-sized BLAS staging buffers never evict
+/// normal command-list scratch chunks or miss exact-size pool lookups.
+pub(super) static PLANE_UPLOAD_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+pub(super) const PLANE_UPLOAD_MAX_ONE: u64 = 16 << 20;
+pub(super) const PLANE_UPLOAD_MOST: u64 = 64 << 20;
+pub(super) const PLANE_UPLOAD_MOST_LIMITED: u64 = 32 << 20;
+
+pub(super) fn plane_upload_bucket(size: u64) -> u64 {
+    if size > 0 && size <= PLANE_UPLOAD_MAX_ONE {
+        size.max(4096).next_power_of_two()
+    } else {
+        size
+    }
+}
+
+pub(super) fn plane_upload_limit(limited: bool) -> u64 {
+    if limited { PLANE_UPLOAD_MOST_LIMITED } else { PLANE_UPLOAD_MOST }
+}
+
+pub(super) fn take_plane_upload(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    let alloc = plane_upload_bucket(size);
+    if alloc <= PLANE_UPLOAD_MAX_ONE
+        && scratch_pool()
+        && let Some(chunk) = PLANE_UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(alloc)
+    {
+        ALIVE[5].fetch_add(1, Ordering::Relaxed);
+        return Some((chunk, alloc));
+    }
+    let (buffer, data) = host.upload_buffer(alloc)?;
+    name(&buffer, || "hwrt plane upload".into());
+    Some((Chunk { buffer, data: data as usize }, alloc))
+}
+
+pub(super) fn give_plane_uploads(chunks: Vec<(Chunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let can_keep = scratch_pool() && !crate::residency::pressured() && !crate::commit::low();
+    let limit = plane_upload_limit(crate::residency::limited_host_ram());
+    let mut freed = Vec::new();
+    if can_keep {
+        let mut spare = PLANE_UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, alloc) in chunks {
+            if alloc <= PLANE_UPLOAD_MAX_ONE && references(&chunk.buffer) == 1 {
+                if let Some(rejected) = spare.give(chunk, alloc, limit) {
+                    freed.push(rejected);
+                }
+            } else {
+                freed.push(chunk);
+            }
+        }
+    } else {
+        freed.extend(chunks.into_iter().map(|(c, _)| c));
+    }
+    drop(freed);
 }
 
 pub(super) static SHARED_RESIDENT_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());

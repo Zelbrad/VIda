@@ -3558,7 +3558,13 @@ impl Drop for Shadow {
 /// memory (`VICTORY_WC_NO_BACK=1`; off by default, enabled under `-Nvidia`).
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if crate::hwrt::full_back() {
+            return false;
+        }
+        let asked = std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1");
+        asked && (!crate::hwrt::requested() || std::env::var_os("VICTORY_WC_NO_BACK_RT").is_none_or(|v| v != "0"))
+    })
 }
 
 /// Minimum size (in bytes) of a write-combined card copy whose shader writes
@@ -4758,6 +4764,22 @@ impl Shadow {
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         self.defer_filtered_write(list, address, len);
+    }
+
+    /// Like [`Shadow::gpu_writes`], but bypasses `recomp_mem` and `wc_no_back`
+    /// filtering. Used for host-emitted DXR postbuild info (`hwrt::emit_postbuild`)
+    /// whose 8/16-byte results MUST read back to title memory to drive BLAS
+    /// compaction copies regardless of Heap 0/2 `cpu_access` classification.
+    #[cfg(windows)]
+    pub(crate) fn gpu_writes_unfiltered(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.gpu_only || (self.place.is_some() && !self.place_tells) {
+            return;
+        }
+        self.written.store(true, Ordering::Relaxed);
+        let len = len.min(self.left(address));
+        if len > 0 {
+            list.defer_gpu_write(self, address as usize, len as usize);
+        }
     }
 
     /// Shaders of `list` may write `[address, address + len)` through an

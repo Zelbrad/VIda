@@ -378,7 +378,7 @@ pub(crate) fn hybrid() -> bool {
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::builder_runs()
+    set() != Set::Off && !crate::pipeline::rays_found()
 }
 
 const REFLECT_DEFAULT: f32 = 1.0;

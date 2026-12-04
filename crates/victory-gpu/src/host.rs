@@ -2346,6 +2346,12 @@ pub(crate) fn dred_light() -> bool {
     })
 }
 
+/// Whether DRED keeps page-fault names (`.0`) or breadcrumbs (`.1`).
+#[allow(dead_code)]
+pub(crate) fn dred_kept() -> (bool, bool) {
+    (dred_on() || dred_light() || dred_faults(), dred_on() || dred_light())
+}
+
 /// Any of the three.
 pub(crate) fn dred_any() -> bool {
     dred_on() || dred_light() || dred_faults()
@@ -2773,6 +2779,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Rust objects kept alive until the list is reset (e.g. `hwrt` scratch leases).
+    held: Vec<Box<dyn Send>>,
+    /// Dedicated upload chunks kept alive until the list is reset (`HostList::plane_upload`).
+    plane_uploads: Vec<(Chunk, u64)>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Small direct-mapped cache of `(shadow_ptr, address, len)` inserted into
@@ -2887,6 +2897,11 @@ impl Deferred {
         if self.kept.capacity() > CAP_MOST {
             self.kept.shrink_to(CAP_MOST);
         }
+        self.held.clear();
+        if self.held.capacity() > CAP_MOST {
+            self.held.shrink_to(CAP_MOST);
+        }
+        give_plane_uploads(std::mem::take(&mut self.plane_uploads));
         self.bound.clear();
         if self.bound.capacity() > CAP_MOST {
             self.bound.shrink_to(CAP_MOST);
@@ -2931,6 +2946,7 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        give_plane_uploads(std::mem::take(&mut self.plane_uploads));
     }
 }
 
@@ -8560,6 +8576,8 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.held.is_empty()
+                && deferred.plane_uploads.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -9115,6 +9133,42 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps `object` until the list is reset, after its last execution
+    /// (used by `crate::hwrt` to hold scratch leases until GPU work finishes).
+    #[allow(dead_code)]
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
+    }
+
+    /// Runs `work` as the list is submitted, in order among its submission-time
+    /// steps on the submitting thread.
+    #[allow(dead_code)]
+    pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
+        self.defer_host(work);
+    }
+
+    /// A copy source owned exclusively by this list until reset after its last
+    /// execution, filled by `fill(mapped_ptr)` at submit time.
+    #[allow(dead_code)]
+    pub(crate) fn plane_upload(
+        &self,
+        size: u64,
+        read: (usize, usize),
+        fill: impl Fn(usize) + Send + 'static,
+    ) -> Option<ID3D12Resource> {
+        let (chunk, alloc) = take_plane_upload(host()?, size)?;
+        let source = chunk.buffer.clone();
+        let destination = chunk.data;
+        self.deferred().plane_uploads.push((chunk, alloc));
+        let len = read.1.saturating_sub(read.0);
+        if len > 0 {
+            self.defer_host_read(read.0, len, move || fill(destination));
+        } else {
+            self.defer_host(move || fill(destination));
+        }
+        Some(source)
     }
 
     /// Whether this is the first time since the reset that the list asks

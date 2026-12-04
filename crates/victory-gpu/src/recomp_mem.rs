@@ -326,16 +326,27 @@ pub extern "system" fn on_free(addr: u64) {
     if addr == 0 || !ANY.load(Acquire) {
         return;
     }
-    let mut map = ALLOCS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(old) = map.remove(&addr) {
-        let idx = (old.cpu_access & 3) as usize;
-        LIVE_COUNT[idx].fetch_sub(1, Relaxed);
-        LIVE_BYTES[idx].fetch_sub(old.end - old.start, Relaxed);
-        if old.synced {
-            adjust_synced_buckets(old.start, old.end, false);
+    let freed_range = {
+        let mut map = ALLOCS.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = map.remove(&addr) {
+            let idx = (old.cpu_access & 3) as usize;
+            LIVE_COUNT[idx].fetch_sub(1, Relaxed);
+            LIVE_BYTES[idx].fetch_sub(old.end - old.start, Relaxed);
+            if old.synced {
+                adjust_synced_buckets(old.start, old.end, false);
+            }
+            bump_buckets(old.start, old.end);
+            GENERATION.fetch_add(1, Release);
+            Some((old.start, old.end - old.start))
+        } else {
+            None
         }
-        bump_buckets(old.start, old.end);
-        GENERATION.fetch_add(1, Release);
+    };
+    #[cfg(windows)]
+    if let Some((start, len)) = freed_range
+        && crate::hwrt::requested()
+    {
+        crate::hwrt::title_memory_freed(start as usize, len as usize);
     }
 }
 
@@ -363,6 +374,10 @@ pub(crate) fn filter_gpu_write(
     buf_start: u64,
     buf_len: u64,
 ) -> WriteFilter {
+    #[cfg(windows)]
+    if crate::hwrt::full_back() {
+        return WriteFilter::KeepWhole;
+    }
     let m = MODE.load(Relaxed);
     if m == 0 || len == 0 || !ANY.load(Acquire) {
         return WriteFilter::KeepWhole;
@@ -470,6 +485,10 @@ fn classify_single(
 /// neighbor 4 KiB page writes from clobbering GPU bytes and avoiding
 /// `GetWriteWatch` on GPU-only buffers) and to filter `picked::declare`.
 pub(crate) fn is_gpu_only_dedicated(start: u64, len: u64) -> bool {
+    #[cfg(windows)]
+    if crate::hwrt::full_back() {
+        return false;
+    }
     if MODE.load(Relaxed) == 0 || len == 0 || !ANY.load(Acquire) {
         return false;
     }
@@ -504,6 +523,10 @@ pub(crate) fn note_refresh_skipped() {
 /// Works for sub-allocations inside large multi-buffer Heap 0/2 slabs and
 /// windows (not only single-buffer dedicated shadows).
 pub(crate) fn is_gpu_only_range_synced(start: u64, len: u64) -> bool {
+    #[cfg(windows)]
+    if crate::hwrt::full_back() {
+        return false;
+    }
     if MODE.load(Relaxed) == 0 || len == 0 || !ANY.load(Acquire) {
         return false;
     }
@@ -630,6 +653,10 @@ pub(crate) fn invalidate_synced(addr: u64, len: u64) {
 /// Whether `picked::declare` can safely skip declaring `Shadow` covering
 /// `[start, start + len)`.
 pub(crate) fn skip_picked(start: u64, len: u64, dedicated_buf: bool) -> bool {
+    #[cfg(windows)]
+    if crate::hwrt::full_back() {
+        return false;
+    }
     let m = MODE.load(Relaxed);
     if m == 0 || len == 0 || !ANY.load(Acquire) {
         return false;
@@ -657,6 +684,10 @@ pub(crate) fn skip_picked(start: u64, len: u64, dedicated_buf: bool) -> bool {
 /// 64x64 readback accessors (`cpu_access=2`), and unregistered textures return
 /// `false` (keep readback).
 pub(crate) fn skip_texture_readback(addr: u64) -> bool {
+    #[cfg(windows)]
+    if crate::hwrt::full_back() {
+        return false;
+    }
     if MODE.load(Relaxed) == 0 || addr == 0 || !ANY.load(Acquire) {
         return false;
     }

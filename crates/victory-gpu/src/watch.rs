@@ -2658,7 +2658,13 @@ static GPU_ONLY_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// as before).
 pub(crate) fn gpu_only_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_ONLY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        #[cfg(windows)]
+        if crate::hwrt::full_back() {
+            return false;
+        }
+        std::env::var_os("VICTORY_GPU_ONLY").is_some_and(|v| v == "1")
+    })
 }
 
 /// The title reserved `[at, at + len)` for memory only its GPU reads and
@@ -6132,6 +6138,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     note_our_write(at, len);
     crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     crate::texback::remapped(at, len);
+    #[cfg(windows)]
+    if crate::hwrt::requested() {
+        crate::hwrt::title_memory_freed(at, len);
+    }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     forget_views(first, last);
     if CHANGING.get().0 && len != 0 {
@@ -6178,6 +6188,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     gpu_only_freed(at, len);
     crate::shadow::gpu_readonly_freed(at, len);
+    if crate::hwrt::requested() {
+        crate::hwrt::title_memory_freed(at, len);
+    }
     // Title memory in place there (`crate::inplace`): let go first, so the
     // heap on its pages does not refuse the call. (Asked of Windows only
     // with something in place.)

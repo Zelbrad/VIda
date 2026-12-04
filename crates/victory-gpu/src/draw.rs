@@ -720,7 +720,7 @@ impl State {
             if !held.is_empty() {
                 crate::host::retire(held);
             }
-        } else if victory_shader::emit::nvidia_mode() {
+        } else if fast_dyn_release() {
             struct Sent(crate::descriptor::host::Held);
             // SAFETY: D3D12 objects are free-threaded; each is let go once.
             unsafe impl Send for Sent {}
@@ -762,9 +762,19 @@ impl State {
     }
 }
 
-/// Dedicated NVIDIA worker for nulling and releasing dynamic descriptor slots
+/// Use the dedicated dynamic-slot release worker + drain/settle recovery in
+/// `take_dynamic`: enabled under `VICTORY_NVIDIA` (1M-capped descriptor heaps)
+/// and under `VICTORY_HW_RT=1` (where VRAM sweeps and retired DXR BLAS/scratch
+/// resources on `victory-later` otherwise starve dynamic descriptor releases).
+/// Inert when neither is set so L6 RT-off spawns no extra worker thread.
+fn fast_dyn_release() -> bool {
+    victory_shader::emit::nvidia_mode() || crate::hwrt::requested()
+}
+
+/// Dedicated worker for nulling and releasing dynamic descriptor slots
 /// (`State::let_go_held`) so completed lists never sit behind 10-96 ms VRAM
-/// sweeps on `victory-later` and starve the 1M-capped NVIDIA descriptor heap.
+/// sweeps or retired DXR buffers on `victory-later` and starve the dynamic
+/// descriptor pool.
 struct DynReleaseQueue {
     jobs: std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
     wake: std::sync::Condvar,
@@ -2250,7 +2260,23 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
-        self.part = self.part.wrapping_add(1);
+        self.replay_inner(list, true);
+    }
+
+    /// Replays command-list state on the **same** host list after an
+    /// [`crate::list::external`] pass (e.g. `hwrt` compute remap/sanitize)
+    /// clobbered D3D12 pipeline/root bindings. Unlike [`Self::replay`] (which
+    /// runs on a brand-new host list after a cut/wait), this does NOT bump
+    /// `self.part`, so `self.fresh_tables` dynamic descriptor tables already
+    /// built in this list remain valid and are reused instead of re-allocated.
+    pub(crate) fn replay_after_external(&mut self, list: &HostList) {
+        self.replay_inner(list, false);
+    }
+
+    fn replay_inner(&mut self, list: &HostList, cut: bool) {
+        if cut {
+            self.part = self.part.wrapping_add(1);
+        }
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2966,6 +2992,27 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // Ours (`VICTORY_HW_RT=1`): host TLAS for the console
+                        // structure address in the title's table.
+                        let console_va = t
+                            .host
+                            .ray_queries
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu == 0 {
+                            once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
+                            return false;
+                        }
+                        self.set_root_view(list, compute, param, RootKind::Srv, gpu);
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -3136,18 +3183,17 @@ impl State {
     }
 
     /// Allocates `count` dynamic descriptor slots from `host`. Under
-    /// `VICTORY_NVIDIA` (where shader-visible descriptor heaps are capped at
-    /// 1,000,000 slots), first drains any queued dynamic-slot releases on the
-    /// dedicated NVIDIA release worker, then settles completed GPU fences and
-    /// drains again so retired submissions return their slots immediately
-    /// instead of dropping draws or material tables.
+    /// `VICTORY_NVIDIA` or `VICTORY_HW_RT=1`, first drains any queued
+    /// dynamic-slot releases on the dedicated release worker, then settles
+    /// completed GPU fences and drains again so retired submissions return
+    /// their slots immediately instead of dropping draws or material tables.
     fn take_dynamic(host: &crate::descriptor::host::HostHeap, count: u32) -> Option<u32> {
-        host.dynamic(count).or_else(|| {
-            if !victory_shader::emit::nvidia_mode() {
-                return None;
-            }
+        if !fast_dyn_release() {
+            return host.dynamic(count);
+        }
+        host.try_dynamic(count).or_else(|| {
             drain_nvidia_dyn_releases();
-            host.dynamic(count).or_else(|| {
+            host.try_dynamic(count).or_else(|| {
                 crate::host::settle_for_fence();
                 drain_nvidia_dyn_releases();
                 host.dynamic(count)
@@ -4513,6 +4559,11 @@ impl State {
             self.keep_pyramid(list);
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
+        }
         if let Some(held) = &held {
             self.fb_tint_after(list, held);
         } else {
@@ -7263,6 +7314,11 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
+        }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -8666,6 +8722,41 @@ mod memo_tests {
             .join()
             .expect("thread");
         assert_eq!(other, Some(first as *const _ as usize));
+    }
+
+    /// `drain_nvidia_dyn_releases` flushes every queued release batch before
+    /// returning so `take_dynamic` sees reclaimed slots immediately.
+    #[test]
+    fn dyn_release_drain_flushes_queued_batches() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+        let done = Arc::new(AtomicU32::new(0));
+        for _ in 0..8 {
+            let d = done.clone();
+            super::nvidia_dyn_release_later(move || {
+                d.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        super::drain_nvidia_dyn_releases();
+        assert_eq!(done.load(Ordering::Acquire), 8);
+    }
+
+    /// `replay_after_external` does not advance `part` (so cached
+    /// `fresh_tables` stay valid on the same host list), whereas `replay`
+    /// after a list cut advances `part`.
+    #[test]
+    fn replay_after_external_preserves_part() {
+        let Some(list) = crate::host::host().and_then(|h| h.new_list().ok()) else {
+            return;
+        };
+        let mut state = super::State::default();
+        assert_eq!(state.part, 0);
+        state.replay_after_external(&list);
+        assert_eq!(state.part, 0);
+        state.replay(&list);
+        assert_eq!(state.part, 1);
     }
 }
 

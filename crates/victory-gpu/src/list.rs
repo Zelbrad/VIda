@@ -195,6 +195,52 @@ impl Drop for StateHold<'_> {
     }
 }
 
+/// Work of ours recorded at a place of a title list (`list::external`): runs
+/// with the host list there and says whether it recorded into it; if it did,
+/// what the title set is set again before the title's next draw or dispatch.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+
+/// Runs `work` at this place of title list `this`: now, or, with
+/// `VICTORY_THIN=1`, when the list's calls are translated (in their order).
+/// False if the list records nowhere.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let work = match thin::put_external(this, work) {
+        Ok(()) => return true,
+        Err(work) => work,
+    };
+    if host_list(this).is_none() {
+        return false;
+    }
+    run_external(this, work);
+    true
+}
+
+/// A hardware ray-tracing structure operation (`VICTORY_HW_RT=1`,
+/// [`crate::hwrt`]) at this place of title list `this`: [`external`] work, so
+/// it runs in the list's order with `VICTORY_THIN=1` and the title's binding
+/// is set again after the instance remapping's dispatch.
+#[cfg(windows)]
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    external(this, Box::new(move |host| crate::hwrt::execute_op(host, op)));
+}
+
+/// [`external`]'s work on the list that records `this`'s calls.
+#[cfg(windows)]
+pub(super) fn run_external(this: This, work: External) {
+    with_state(this, |host, state| {
+        if work(host) {
+            state.replay_after_external(host);
+        }
+    });
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]

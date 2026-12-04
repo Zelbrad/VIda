@@ -554,7 +554,7 @@ fn set() -> Set {
 /// Whether a stand-in is on (for the diffuse light, for reflections, or the
 /// clamp of the probes' misses): set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some() || probe_clamp().is_some()) && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some() || probe_clamp().is_some()) && !crate::pipeline::rays_found()
 }
 
 /// Whether the stand-in for reflections is set (`VICTORY_AMBIENT_SPECULAR`).
@@ -606,7 +606,7 @@ fn specular_clamp_tint() -> f32 {
 /// nothing (with the structure builder they are misses of real structures,
 /// left as they are).
 pub(crate) fn probe_clamp_on() -> bool {
-    probe_clamp().is_some() && !crate::pipeline::builder_runs()
+    probe_clamp().is_some() && !crate::pipeline::rays_found()
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -1868,7 +1868,7 @@ pub(crate) fn note_miss(note: MissNote) {
     } else {
         format!(
             "; painted (VICTORY_AMBIENT_SPECULAR_TINT, the structure builder {}): {:?}{}{}{}",
-            if crate::pipeline::builder_runs() { "on: painted texels are rays that missed" } else { "off" },
+            if crate::pipeline::rays_found() { "on: painted texels are rays that missed" } else { "off" },
             painted.layers,
             if painted.sky { " and sky" } else { "" },
             if painted.probe {
@@ -1885,7 +1885,7 @@ pub(crate) fn note_miss(note: MissNote) {
              VICTORY_AMBIENT_PROBE_TINT={}{}): {} dispatches held down to {share} of the room's slow mean, {} left \
              (before a frame's light was kept, or no buffer of rays found)",
             probe_tint(),
-            if crate::pipeline::builder_runs() { ", off: the structure builder runs" } else { "" },
+            if crate::pipeline::rays_found() { ", off: the structure builder runs" } else { "" },
             PROBE_CAPPED[0].swap(0, Relaxed),
             PROBE_CAPPED[1].swap(0, Relaxed),
         ),
