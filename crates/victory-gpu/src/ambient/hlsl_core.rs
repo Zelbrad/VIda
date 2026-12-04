@@ -628,11 +628,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, has / typical) : 1.0;
     float est_u = max(dot(found_u, LUMA), 1e-6);
     float most_r = lerp(1.0, most, ramp);
-    bool is_probe = probe != 0u && (at.x & 15u) == 0u && (at.y & 15u) == 0u;
+    bool is_probe = (probe & 1u) != 0u && (at.x & 15u) == 0u && (at.y & 15u) == 0u;
+    bool rt_band = (probe & 2u) != 0u;
 
     float open = 1.0;
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0
-        && (is_probe || typical < est_u || hole > 0.0 || typical * most < est_u * most_r))
+        && (rt_band || is_probe || typical < est_u || hole > 0.0 || typical * most < est_u * most_r))
     {
         float ao_sum = 0.0;
         const int N = 12;
@@ -649,16 +650,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 found = found_u * open;
     float estimate = max(dot(found, LUMA), 1e-6);
-    float top = max(estimate * most_r, typical * most);
-    float lack = saturate(1.0 - typical / estimate);
-    float lift = max(lack, hole);
-    bool clamped = has > top;
-    if (clamped) {
-        was *= top / max(has, 1e-6);
-    }
-    float3 written = lift > 0.0 ? max(was, found * lift) : was;
-    if (is_bad || clamped || lift > 0.0) {
+    float3 written;
+    if (rt_band) {
+        // `VICTORY_AMBIENT_RT=<least>,<most>`: keep traced RT diffuse between
+        // `least * estimate` (air slot) and `most * estimate`, preserving RT
+        // detail inside the band while lifting dark interiors and clamping spikes.
+        float top = estimate * most;
+        float least = air;
+        if (has > top) {
+            was *= top / max(has, 1e-6);
+        }
+        written = max(was, found * least);
         light[p] = pack(written);
+    } else {
+        float top = max(estimate * most_r, typical * most);
+        float lack = saturate(1.0 - typical / estimate);
+        float lift = max(lack, hole);
+        bool clamped = has > top;
+        if (clamped) {
+            was *= top / max(has, 1e-6);
+        }
+        written = lift > 0.0 ? max(was, found * lift) : was;
+        if (is_bad || clamped || lift > 0.0) {
+            light[p] = pack(written);
+        }
     }
     if (is_probe) {
         uint ignored;

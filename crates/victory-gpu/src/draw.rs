@@ -4574,7 +4574,7 @@ impl State {
             // Ours after the fallback's only beside it (`crate::ambient::hybrid`).
             if (!fallback || crate::ambient::hybrid())
                 && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && crate::ambient::on()
+                && crate::ambient::on_role(role)
                 && self.ambient(list, p, role, [x, y, z])
             {
                 self.host_pipeline = 0;
@@ -7299,7 +7299,7 @@ impl State {
                 // Ours after the fallback's only beside it (`crate::ambient::hybrid`).
                 if (!fallback || crate::ambient::hybrid())
                     && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                    && crate::ambient::on()
+                    && crate::ambient::on_role(role)
                     && self.ambient(list, p, role, [0, 0, 0])
                 {
                     self.host_pipeline = 0;

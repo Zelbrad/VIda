@@ -494,6 +494,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::wave32_relax() {
             bytes.extend_from_slice(b"VICTORY_WAVE32_RELAX=1");
         }
+        // NaN/Inf scrub on pixel colour outputs and float image stores
+        // (`VICTORY_NAN_SCRUB=1`): only appended when enabled so default keys stay unchanged.
+        if victory_shader::emit::nan_scrub() {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
+        }
         // Hardware ray tracing (Darner's port): lifted traversal loops and
         // forced misses. Only when on, so the translations without it keep
         // their key.

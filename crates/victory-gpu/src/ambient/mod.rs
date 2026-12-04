@@ -376,9 +376,87 @@ pub(crate) fn hybrid() -> bool {
     })
 }
 
-/// Whether the stand-in is on: set, and the title's rays find nothing.
+/// With ray tracing (`VICTORY_AMBIENT_RT=<least>,<most>`; unset: off, the
+/// title's own light whenever rays find geometry): the diffuse light the
+/// title's resolve leaves is kept between `least` and `most` times the
+/// estimate (`VICTORY_AMBIENT=<share>`), keeping traced RT detail inside the
+/// band while lifting black/dim interiors and clamping spikes. Reflections,
+/// air, alpha, and shadows stay 100% the title's own RT.
+/// Ported from Darner d8a3dec `ambient.rs` (originally avatarmanz/VIctory-7900XTX).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Band {
+    least: f32,
+    most: f32,
+}
+
+fn parse_band(set: &str) -> Option<Band> {
+    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let least = parts.next().flatten()?;
+    // The top is never under the floor; a missing top is four times, as without rays.
+    let most = parts.next().flatten().unwrap_or(4.0).max(least).max(1e-3);
+    Some(Band { least, most })
+}
+
+fn rt_band() -> Option<Band> {
+    static SET: OnceLock<Option<Band>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let text = std::env::var("VICTORY_AMBIENT_RT").ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        let Some(band) = parse_band(trimmed) else {
+            tracing::warn!(set = %text, "VICTORY_AMBIENT_RT is not <least>,<most>: no band");
+            return None;
+        };
+        if !matches!(set(), Set::Estimate(_)) {
+            tracing::warn!("VICTORY_AMBIENT_RT needs VICTORY_AMBIENT=<share> (the estimate): no band");
+            return None;
+        }
+        if trimmed.split(',').count() > 2 {
+            tracing::warn!(set = %text, "VICTORY_AMBIENT_RT: only <least>,<most> are taken");
+        }
+        tracing::info!(
+            least = band.least,
+            most = band.most,
+            "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)"
+        );
+        Some(band)
+    })
+}
+
+fn runs(role: Role, any: bool, estimate: bool, rays: bool, band: bool) -> bool {
+    if rays {
+        band && estimate && matches!(role, Role::Resolve { .. } | Role::Radiance)
+    } else {
+        any
+    }
+}
+
+/// Whether the stand-in is on at all: set, and either rays find nothing or
+/// `VICTORY_AMBIENT_RT` is active for diffuse banding.
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::rays_found()
+    let s = set();
+    if s == Set::Off {
+        return false;
+    }
+    if !crate::pipeline::rays_found() {
+        return true;
+    }
+    matches!(s, Set::Estimate(_)) && rt_band().is_some()
+}
+
+/// Whether the stand-in runs after the title's program of `role`: when rays
+/// are found (HW RT or BVH builder), only `Role::Radiance` and `Role::Resolve`
+/// run, and only when `VICTORY_AMBIENT_RT=<least>,<most>` and
+/// `VICTORY_AMBIENT=<share>` are both set.
+pub(crate) fn on_role(role: Role) -> bool {
+    let s = set();
+    if s == Set::Off {
+        return false;
+    }
+    let rays = crate::pipeline::rays_found();
+    runs(role, true, matches!(s, Set::Estimate(_)), rays, rays && rt_band().is_some())
 }
 
 const REFLECT_DEFAULT: f32 = 1.0;
@@ -1036,13 +1114,26 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let mut glass = glass_reflect_level();
     let mut water = water_reflect_level();
     let mut raymiss = raymiss_reflect_level();
-    let alpha = alpha_limit();
-    let air_lim = air();
+    let mut alpha = alpha_limit();
+    let mut air_lim = air();
     let mut secondary = secondary_level();
     let mut lights = lights_level();
     let mut laser_depth = laser_depth_on();
     let mut particle_depth = particle_depth_on();
-    if hybrid() {
+    let rt_band_active = if crate::pipeline::rays_found() {
+        let Some(band) = rt_band().filter(|_| matches!(set(), Set::Estimate(_))) else {
+            return false;
+        };
+        if !matches!(role, Role::Radiance | Role::Resolve { .. }) {
+            return false;
+        }
+        (reflect, glass, water, raymiss, alpha, air_lim, secondary, lights) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        (laser_depth, particle_depth) = (false, false);
+        Some(band)
+    } else {
+        None
+    };
+    if hybrid() && rt_band_active.is_none() {
         // The fallback lights the picture; ours only measures the light around
         // (nothing written to the title's images) for the alpha froxels' bound.
         if !role.in_hybrid() {
@@ -1335,9 +1426,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             words[6] = views.size[0];
             words[7] = views.size[1];
             words[8] = follow(role).to_bits();
-            words[9] = if role == Role::Alpha { alpha } else { 4.0f32 }.to_bits();
-            words[10] = air_lim.to_bits();
-            words[11] = u32::from(if role == Role::Alpha { local_gate } else { crate::lightprobe::on() });
+            words[9] = if role == Role::Alpha {
+                alpha
+            } else if let Some(b) = rt_band_active {
+                b.most
+            } else {
+                4.0f32
+            }
+            .to_bits();
+            words[10] = if let Some(b) = rt_band_active { b.least } else { air_lim }.to_bits();
+            words[11] = u32::from(if role == Role::Alpha { local_gate } else { crate::lightprobe::on() })
+                | if rt_band_active.is_some() { 2 } else { 0 };
             words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
             words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
             words[14] = (frame_ms(role) / 1000.0).to_bits();
@@ -1524,12 +1623,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies]);
                     }
                 }
-                // Phase 3: Full-res Diffuse + Rough-Specular GI (`raise_ext`).
+                // Phase 3: Full-res Diffuse + Rough-Specular GI (`raise_ext`),
+                // or pure diffuse band (`pass.raise`) under `VICTORY_AMBIENT_RT`
+                // so traced RT rough-specular and sky passes stay untouched.
                 if do_raise {
                     if !u0_synced {
                         uav_barrier(l);
                     }
-                    if has_stencil || has_normal || has_rough_spec {
+                    if rt_band_active.is_none() && (has_stencil || has_normal || has_rough_spec) {
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
                         ewords[15] = u32::from(has_stencil)
@@ -1862,5 +1963,29 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("RAISE_EXT mode {mode}: {e}"));
         }
+    }
+
+    #[test]
+    fn the_band_with_rays() {
+        assert_eq!(parse_band("0.7,1.5"), Some(Band { least: 0.7, most: 1.5 }));
+        assert_eq!(parse_band("0.5"), Some(Band { least: 0.5, most: 4.0 }));
+        assert_eq!(parse_band("2.0,1.0"), Some(Band { least: 2.0, most: 2.0 }));
+        assert_eq!(parse_band("bad"), None);
+        assert_eq!(parse_band("-0.1,1.0"), None);
+        let resolve = Role::Resolve { cb: false };
+        // Without rays: behaves as before regardless of band.
+        assert!(runs(resolve, true, true, false, false));
+        assert!(runs(Role::Air, true, true, false, false));
+        // With rays and no band: everything off.
+        assert!(!runs(resolve, true, true, true, false));
+        assert!(!runs(Role::Radiance, true, true, true, false));
+        // With rays and band (and estimate): only diffuse Radiance/Resolve run.
+        assert!(runs(resolve, true, true, true, true));
+        assert!(runs(Role::Radiance, true, true, true, true));
+        assert!(!runs(Role::Air, true, true, true, true));
+        assert!(!runs(Role::Alpha, true, true, true, true));
+        assert!(!runs(Role::Secondary, true, true, true, true));
+        // Band requires estimate mode, not constant.
+        assert!(!runs(resolve, true, false, true, true));
     }
 }
