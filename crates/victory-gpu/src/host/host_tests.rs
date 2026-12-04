@@ -1,4 +1,4 @@
-﻿//! Unit tests for host breadcrumbs, trails, scratch pools, and refresh batching.
+//! Unit tests for host breadcrumbs, trails, scratch pools, and refresh batching.
 
 use super::*;
 

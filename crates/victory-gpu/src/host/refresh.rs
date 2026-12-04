@@ -1,4 +1,4 @@
-﻿//! Refresh batching, memory copy helpers, and pooled read-back buffers.
+//! Refresh batching, memory copy helpers, and pooled read-back buffers.
 
 use super::*;
 

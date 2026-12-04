@@ -1,4 +1,4 @@
-﻿//! Scratch, shared-resident, and list-upload buffer pools.
+//! Scratch, shared-resident, and list-upload buffer pools.
 
 use super::*;
 
