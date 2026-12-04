@@ -14,7 +14,7 @@
 
 [![VIda-RT: a full mission](https://github.com/Zelbrad/VIda/releases/download/rt-v1.0/vida-rt-mission.jpg)](https://vimeo.com/1252779244)
 
-**▶ Click the picture to watch a full mission** (11 minutes, recorded while playing). **[▶ Watch the trailer](https://vimeo.com/1252659238).** VIda-RT is VIda with the game's own
+**▶ Click the picture to watch a full mission** (11 minutes, recorded while playing). **[▶ The 15-second trailer](https://github.com/Zelbrad/VIda/releases/download/rt-v1.0/VIda-RT-gameplay-clip.mp4)** (video file). VIda-RT is VIda with the game's own
 ray-traced light, shadows and reflections, running on the graphics card's RT hardware
 (DirectX Raytracing 1.1). Get it from the **[VIda-RT v1.0 release](../../releases/tag/rt-v1.0)**
 and read **[README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)**. It needs more memory
