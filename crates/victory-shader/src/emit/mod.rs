@@ -1148,6 +1148,67 @@ pub fn emit_with_retries(
     }
 }
 
+thread_local! {
+    /// Current container's 16-hex BLAKE3 prefix being translated on this thread
+    /// (set by [`with_program`]), for per-program switches such as
+    /// `VICTORY_WAVE_WIDE_FALLBACK_SKIP`.
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs `f` with `hash` (the first 16 lowercase hex digits of the container's
+/// BLAKE3 hash) recorded as the current program on this thread, restoring the
+/// previous value on return or unwind.
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    struct Restore(String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROGRAM.with(|p| *p.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = PROGRAM.with(|p| p.replace(hash.to_ascii_lowercase()));
+    let _guard = Restore(prev);
+    f()
+}
+
+/// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`,
+/// `sr_denoising:CS_TemporalResolve*`) and screen-probe programs: ported from
+/// Darner `darner-shader/src/emit/lower/analysis.rs:329`. In the wave-wide or
+/// approximate form they wrote garbage colour into glossy surfaces (green
+/// floors, glitter in windows) and specks indoors.
+const WIDE_SKIP_DEFAULT: [&str; 20] = [
+    "068786c4b7e04851", "0ffd3b911e35e7d0", "1069ceb574bc92ca", "34992f2b65a789a5", "3c9d23fa83d63d43",
+    "4031c6c05fa7ec48", "441c0b3940ddfa2d", "6547aeeef562cc81", "7168dd781ca7efb9", "71883e40620a567a",
+    "780546beec578f2c", "81c535cf85fd9fd5", "cdaa46da629ca631",
+    // The indirect light's screen probes.
+    "0f9382de73901605", "5964b734c70b91eb", "be1e7049f0bd75d0", "c44697c4f620d86e", "ca91c1392fd098a4",
+    "d5f6125b52723fc9", "f76abe011ea678b3",
+];
+
+fn parse_wide_skip(val: Option<&str>) -> Vec<String> {
+    match val {
+        None => WIDE_SKIP_DEFAULT.iter().map(|h| (*h).to_owned()).collect(),
+        Some(v) => v
+            .split([',', '+'])
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect(),
+    }
+}
+
+/// Whether the program being translated ([`with_program`]) is one of
+/// `VICTORY_WAVE_WIDE_FALLBACK_SKIP=<hash prefix>,...` (or `+`): no wave-wide
+/// or approximate local-wave fallback for it. Unset: [`WIDE_SKIP_DEFAULT`];
+/// empty: none.
+pub(crate) fn wide_fallback_skipped() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| parse_wide_skip(std::env::var("VICTORY_WAVE_WIDE_FALLBACK_SKIP").ok().as_deref()));
+    !list.is_empty()
+        && PROGRAM.with(|p| {
+            let p = p.borrow();
+            !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+        })
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -1193,6 +1254,13 @@ pub fn emit(
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
         let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        // The reflections' and screen probes' programs (`wide_fallback_skipped`,
+        // `VICTORY_WAVE_WIDE_FALLBACK_SKIP`) take only exact barrier-free forms:
+        // not deep skips, not wave-wide branches, not approximate local waves.
+        // `VICTORY_WAVE_WIDE=1` still widens them; `VICTORY_WAVE_WIDE_FALLBACK_SKIP=`
+        // (empty) takes every form again.
+        let skipped =
+            wide_fallback_skipped() && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "1");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -1251,10 +1319,13 @@ pub fn emit(
             wide_on,
             std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_some_and(|v| v == "0"),
             threads,
-        );
+        ) && !wide_fallback_skipped();
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            if !exact && skipped {
+                break;
+            }
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
@@ -1315,7 +1386,7 @@ pub fn emit(
                 }
             }
         }
-        if local_on && !exact_only {
+        if local_on && !exact_only && !skipped {
             // Last: every mask and lane read per host wave.
             if !strict {
                 for (name, f) in &forms {
@@ -1342,7 +1413,8 @@ pub fn emit(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0")
+                && (!wide_fallback_skipped() || std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")) =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All);
             match again {
@@ -4680,6 +4752,38 @@ mod barycentric_tests {
                 assert_ne!(a >> place & 1, b >> place & 1, "({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn wide_skip_default_and_with_program_restore_cleanly() {
+        let def = parse_wide_skip(None);
+        assert_eq!(def.len(), 20);
+        assert!(def.contains(&"6547aeeef562cc81".to_owned()));
+        assert!(def.contains(&"0f9382de73901605".to_owned()));
+        assert!(parse_wide_skip(Some("")).is_empty());
+        assert_eq!(
+            parse_wide_skip(Some("ABCD, ef01 + 2345")),
+            vec!["abcd".to_owned(), "ef01".to_owned(), "2345".to_owned()]
+        );
+
+        assert!(!wide_fallback_skipped());
+        with_program("6547aeeef562cc81", || {
+            assert!(wide_fallback_skipped());
+            with_program("1111111111111111", || {
+                assert!(!wide_fallback_skipped());
+            });
+            assert!(wide_fallback_skipped());
+        });
+        assert!(!wide_fallback_skipped());
+
+        let caught = std::panic::catch_unwind(|| {
+            with_program("0f9382de73901605", || {
+                assert!(wide_fallback_skipped());
+                panic!("simulated failure");
+            });
+        });
+        assert!(caught.is_err());
+        assert!(!wide_fallback_skipped());
     }
 }
 

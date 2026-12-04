@@ -458,6 +458,18 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // Per-program wave-wide skip list (`VICTORY_WAVE_WIDE_FALLBACK_SKIP`):
+        // unset uses `WIDE_SKIP_DEFAULT` (20 reflection & screen-probe hashes),
+        // distinct from an explicit empty override (`=`).
+        bytes.extend_from_slice(b"VICTORY_WAVE_WIDE_FALLBACK_SKIP");
+        match std::env::var_os("VICTORY_WAVE_WIDE_FALLBACK_SKIP") {
+            None => bytes.extend_from_slice(b":default\0"),
+            Some(value) => {
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
@@ -722,11 +734,14 @@ pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<Ho
 
 fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
-        let run = || victory_shader::emit::translate(c);
-        match mask {
-            Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
-            None => run(),
-        }
+        let hash = blake3::hash(c).to_hex();
+        victory_shader::emit::with_program(&hash[..16], || {
+            let run = || victory_shader::emit::translate(c);
+            match mask {
+                Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
+                None => run(),
+            }
+        })
         .map_err(|e| e.to_string())
     };
     // The PostFX composite without its vignette and/or screen overlay
@@ -736,8 +751,11 @@ fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShade
         && let Some((vignette, overlay, gradient, mark)) = postfx_strips(container)
     {
         let translate = |c: &[u8]| {
-            victory_shader::emit::with_postfx_gradient_strip(gradient, || {
-                victory_shader::emit::with_postfx_strips(vignette, overlay, || victory_shader::emit::translate(c))
+            let hash = blake3::hash(c).to_hex();
+            victory_shader::emit::with_program(&hash[..16], || {
+                victory_shader::emit::with_postfx_gradient_strip(gradient, || {
+                    victory_shader::emit::with_postfx_strips(vignette, overlay, || victory_shader::emit::translate(c))
+                })
             })
             .map_err(|e| e.to_string())
         };
