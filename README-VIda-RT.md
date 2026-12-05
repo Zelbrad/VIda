@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# VIda RT 2.0
+# VIda RT 2.0.1
 
 **VIda with the game's own ray tracing, running on your graphics card's ray-tracing hardware.
 From 2.0 on, this is the main VIda download.**
@@ -25,6 +25,8 @@ a PC graphics card.
 
 ## What's new in 2.0
 
+- **2.0.1 (hotfix):** the interface no longer comes out too big on 1920x1080 and
+  2560x1440 screens; the launcher scales it to the screen by itself (see Known issues).
 - **Smoother in the city.** Preparing the ray-tracing structures on the CPU, the biggest
   cost while driving through the city, takes about a third of the time it did. The
   slowest moments are much rarer.
@@ -51,7 +53,7 @@ a PC graphics card.
 
 ## Setup
 
-1. Download `VIda-RT-v2.0.zip` from the [VIda RT 2.0 release](../../releases/tag/rt-v2.0)
+1. Download `VIda-RT-v2.0.1.zip` from the [VIda RT 2.0.1 release](../../releases/tag/rt-v2.0.1)
    and unpack it into a folder of its own.
 2. Open `Play-VIda-RT.cmd` in Notepad and change the line `set "game=..."` to the full
    path of your `game_scarlett_master.exe`. Save.
@@ -137,11 +139,11 @@ most.
 - **Start OBS (or other capture tools) before the game.** Hooking into the game while it
   runs can reset the graphics driver and close the game.
 - **The first start after an update is slow** (see Setup).
-- **Interface too big on your screen** (most likely at 1920x1080 or other non-ultrawide sizes)?
-  Open `Play-VIda-RT.cmd` in Notepad and change `set "VICTORY_UI_SCALE=0"` to
-  `set "VICTORY_UI_SCALE=1"`. The interface then shrinks to fit your screen. The catch: some
-  icons on the radio wheel (and maybe the map) can sit slightly out of place. A proper fix
-  is coming.
+- **Interface size.** Since 2.0.1 the interface is scaled to your screen by itself on 1920x1080
+  and 2560x1440 screens. On ultrawide and 4K screens it stays at the game's own size, because
+  scaling there moved map and radio-wheel markers. To choose yourself, open `Play-VIda-RT.cmd` in
+  Notepad and change `set "VICTORY_UI_SCALE=auto"` to `1` (scaled to the screen) or `0` (the
+  game's own size).
 
 ## What's inside VIda RT 2.0
 
@@ -170,7 +172,7 @@ Every setting is in `Play-VIda-RT.cmd`, grouped and commented.
 ## Source code and licence
 
 VIda RT is free software under the GNU General Public License v3 (see `LICENSE`). Its
-source is the [`rt` branch](../../tree/rt) of this repository; the release tag is `rt-v2.0`
+source is the [`rt` branch](../../tree/rt) of this repository; the release tag is `rt-v2.0.1`
 (v1.0: `rt-v1.0`).
 
 ## Credits
