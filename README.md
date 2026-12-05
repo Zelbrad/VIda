@@ -8,7 +8,7 @@
 > **VIda RT 2.0 is the main VIda download**: VIda with the game's own ray tracing on your
 > graphics card's RT hardware. **To play it, start with
 > [README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)** and the
-> [VIda RT 2.0 release](../../releases/tag/rt-v2.0). The rest of this page is ReVIctory's
+> [VIda RT 2.0.1 release](../../releases/tag/rt-v2.0.1). The rest of this page is ReVIctory's
 > own documentation, which VIda builds on.
 
 ## VIda RT 2.0
@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/5953d88c-50c9-40ef-94bc-93df21fec762
 VIda RT is VIda with the game's own ray-traced light, shadows and reflections, running on
 the graphics card's RT hardware (DirectX Raytracing 1.1). New in 2.0: smoother in the city,
 PC keyboard and mouse (the mouse turns the camera; keys in `bindings.ini`), W and S drive,
-and less memory. Get it from the **[VIda RT 2.0 release](../../releases/tag/rt-v2.0)** and
+and less memory. Get it from the **[VIda RT 2.0.1 release](../../releases/tag/rt-v2.0.1)** and
 read **[README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)**.
 
 The older VIda without ray tracing (v1.2, [README-VIda.md](README-VIda.md)) stays on the
