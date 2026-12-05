@@ -10,6 +10,10 @@
 **VIda with the game's own ray tracing, running on your graphics card's ray-tracing hardware.
 From 2.0 on, this is the main VIda download.**
 
+**VIda RT 2.0 in the city (24 seconds):**
+
+https://github.com/user-attachments/assets/5953d88c-50c9-40ef-94bc-93df21fec762
+
 VIda RT is VIda (an everyday play build of ReVIctory) with ray tracing turned on. It is not
 a filter or an added effect. The game's ray-traced light, shadows and reflections are the
 console's own, translated to DirectX Raytracing 1.1 so that they run on the RT hardware of
