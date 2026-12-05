@@ -5,26 +5,25 @@
   </picture>
 </p>
 
-> **VIda** is an everyday play build of ReVIctory-Plus: trees, puddles and car panels
-> fixed. **To play it, start with [README-VIda.md](README-VIda.md)** and the
-> [latest release](../../releases/latest). The rest of this page is ReVIctory's own
-> documentation, which VIda builds on.
+> **VIda RT 2.0 is the main VIda download**: VIda with the game's own ray tracing on your
+> graphics card's RT hardware. **To play it, start with
+> [README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)** and the
+> [VIda RT 2.0 release](../../releases/tag/rt-v2.0). The rest of this page is ReVIctory's
+> own documentation, which VIda builds on.
 
-## New: VIda-RT, with ray tracing
-
-**The trailer (15 seconds):**
+## VIda RT 2.0
 
 https://github.com/user-attachments/assets/2d82df80-8a9a-4d67-baeb-c4782b667dcd
 
-**A full mission (11 minutes, recorded while playing), on Vimeo:**
+VIda RT is VIda with the game's own ray-traced light, shadows and reflections, running on
+the graphics card's RT hardware (DirectX Raytracing 1.1). New in 2.0: smoother in the city,
+PC keyboard and mouse (the mouse turns the camera; keys in `bindings.ini`), W and S drive,
+and less memory. Get it from the **[VIda RT 2.0 release](../../releases/tag/rt-v2.0)** and
+read **[README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)**. It needs 32 GB of RAM, a big
+page file and an AMD Radeon RX 9000 card.
 
-[![VIda-RT: a full mission](https://github.com/Zelbrad/VIda/releases/download/rt-v1.0/vida-rt-mission.jpg)](https://vimeo.com/1252779244)
-
-**▶ Click the picture to watch the full mission.** VIda-RT is VIda with the game's own
-ray-traced light, shadows and reflections, running on the graphics card's RT hardware
-(DirectX Raytracing 1.1). Get it from the **[VIda-RT v1.0 release](../../releases/tag/rt-v1.0)**
-and read **[README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)**. It needs more memory
-than VIda (32 GB of RAM and a big page file) and an AMD Radeon RX 9000 card.
+The older VIda without ray tracing (v1.2, [README-VIda.md](README-VIda.md)) stays on the
+[releases page](../../releases/tag/v1.2) but is no longer updated.
 
 # ReVIctory
 
