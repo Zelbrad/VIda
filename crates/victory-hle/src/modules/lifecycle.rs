@@ -311,6 +311,10 @@ extern "system" fn window_proc(
     // Auto-hide the Windows cursor inside the game window's client area while
     // GTA mouse-look lock (`~` / `F2`) is active, and restore it immediately
     // when unlocked (`~` / `F2` / `Esc` / `P`).
+    // The mouse wheel, for the PC keys (counted only while the mouse is captured).
+    if message == wm::WM_MOUSEWHEEL {
+        super::gameinput::wheel_scroll(i32::from((wparam >> 16) as u16 as i16));
+    }
     if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
         static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
         if super::gameinput::cursor_locked() {

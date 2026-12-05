@@ -69,7 +69,21 @@ pub(crate) enum Seat {
 /// 0: not checked yet, 1: not the known build, else the image base.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static LAST_LOGGED: AtomicU8 = AtomicU8::new(0);
-static CACHE: Mutex<Option<(Instant, Seat)>> = Mutex::new(None);
+/// Set by [`menu_or_paused`] when it found the wheel open (read right after, same thread).
+static WHEEL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CACHE: Mutex<Option<(Instant, State)>> = Mutex::new(None);
+
+/// One reading of the title's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct State {
+    /// The title is build 1.0.2.1, so the rest means something.
+    pub known: bool,
+    /// On a menu, the map, paused, or not in the world yet.
+    pub menu: bool,
+    /// The weapon / equipment / radio wheel is open.
+    pub wheel: bool,
+    pub seat: Seat,
+}
 
 fn read<const N: usize>(at: u64) -> Option<[u8; N]> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -182,6 +196,7 @@ fn menu_or_paused(base: u64) -> bool {
                     return Some(true);
                 }
                 if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) {
+                    WHEEL_SEEN.store(true, Ordering::Relaxed);
                     return Some(false);
                 }
             }
@@ -319,11 +334,13 @@ fn is_aircraft(veh: u64) -> bool {
     check().unwrap_or(false)
 }
 
-fn read_seat() -> Seat {
-    let Some(base) = base() else { return Seat::None };
+fn read_state() -> State {
+    let Some(base) = base() else { return State::default() };
+    WHEEL_SEEN.store(false, Ordering::Relaxed);
     if menu_or_paused(base) {
-        return Seat::None;
+        return State { known: true, menu: true, ..State::default() };
     }
+    let wheel = WHEEL_SEEN.load(Ordering::Relaxed);
     let walk = || -> Option<Seat> {
         let player = u64_at(base + LOCAL_PLAYER as u64).filter(|&p| ptr_ok(p))?;
         let ped_handle = u32_at(player + 0x9c)?;
@@ -334,23 +351,34 @@ fn read_seat() -> Seat {
             Seat::Passenger
         })
     };
-    walk().unwrap_or(Seat::None)
+    State { known: true, menu: false, wheel, seat: walk().unwrap_or(Seat::None) }
 }
 
-/// The player's seat, read again at most every 32 ms.
+/// The player's seat.
 pub(crate) fn seat() -> Seat {
+    state().seat
+}
+
+/// The title's state, read again at most every 32 ms.
+pub(crate) fn state() -> State {
     let now = Instant::now();
     let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((at, seat)) = *cache
+    if let Some((at, state)) = *cache
         && now.saturating_duration_since(at) < FRESH
     {
-        return seat;
+        return state;
     }
-    let seat = read_seat();
-    *cache = Some((now, seat));
+    let state = read_state();
+    *cache = Some((now, state));
+    let seat = state.seat;
     let code = seat as u8;
     if LAST_LOGGED.swap(code, Ordering::Relaxed) != code {
         tracing::info!(?seat, "vehicle seat changed");
     }
-    seat
+    state
+}
+
+/// The image base once known to be build 1.0.2.1 (for the camera hook).
+pub(crate) fn known_base() -> Option<usize> {
+    base().map(|b| b as usize)
 }

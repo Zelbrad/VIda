@@ -322,6 +322,105 @@ fn active_bindings() -> &'static bindings::Bindings {
     }
 }
 
+/// The title's state, for the mouse: known build, menu up, weapon wheel open.
+#[derive(Clone, Copy, Default)]
+struct Game {
+    known: bool,
+    menu: bool,
+    wheel: bool,
+}
+
+fn game_state() -> Game {
+    #[cfg(all(windows, target_arch = "x86_64", not(test)))]
+    {
+        let s = crate::title_seat::state();
+        Game { known: s.known, menu: s.menu, wheel: s.wheel }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64", not(test))))]
+    {
+        Game::default()
+    }
+}
+
+/// Whether the mouse turns the camera through the title's look input.
+fn camera_hooked() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64", not(test)))]
+    {
+        crate::mouse_camera::installed()
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64", not(test))))]
+    {
+        false
+    }
+}
+
+#[cfg_attr(any(test, not(all(windows, target_arch = "x86_64"))), allow(unused_variables))]
+fn camera_add(dx: i32, dy: i32) {
+    #[cfg(all(windows, target_arch = "x86_64", not(test)))]
+    crate::mouse_camera::add(dx, dy);
+}
+
+fn camera_clear() {
+    #[cfg(all(windows, target_arch = "x86_64", not(test)))]
+    crate::mouse_camera::clear();
+}
+
+#[cfg_attr(any(test, not(all(windows, target_arch = "x86_64"))), allow(unused_variables))]
+fn camera_feel(sens: f32, invert_y: bool) {
+    #[cfg(all(windows, target_arch = "x86_64", not(test)))]
+    crate::mouse_camera::set_feel(sens, invert_y);
+}
+
+/// Wheel delta from the window procedure, in `WHEEL_DELTA` units (120 a notch).
+static WHEEL_SUM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// A `WM_MOUSEWHEEL` delta; counted only while the mouse is captured.
+pub(crate) fn wheel_scroll(delta: i32) {
+    #[cfg(windows)]
+    if CURSOR_LOCKED.load(Ordering::Relaxed) {
+        WHEEL_SUM.fetch_add(delta, Ordering::Relaxed);
+    }
+    #[cfg(not(windows))]
+    let _ = delta;
+}
+
+/// Turns wheel notches into short presses of [`bindings::WHEEL_UP`] /
+/// [`bindings::WHEEL_DOWN`]: 70 ms down, 40 ms up, at most 16 waiting.
+#[derive(Default)]
+struct WheelKeys {
+    pending: i32,
+    down: Option<(u8, Instant)>,
+    free_at: Option<Instant>,
+}
+
+impl WheelKeys {
+    fn poll(&mut self, now: Instant) -> Option<u8> {
+        let sum = WHEEL_SUM.swap(0, Ordering::Relaxed);
+        let notches = sum / 120;
+        if sum % 120 != 0 {
+            WHEEL_SUM.fetch_add(sum % 120, Ordering::Relaxed);
+        }
+        self.pending = (self.pending + notches).clamp(-16, 16);
+        if let Some((_, until)) = self.down
+            && now >= until
+        {
+            self.down = None;
+            self.free_at = Some(now + Duration::from_millis(40));
+        }
+        if self.down.is_none() && self.free_at.is_none_or(|t| now >= t) && self.pending != 0 {
+            let key = if self.pending > 0 { bindings::WHEEL_UP } else { bindings::WHEEL_DOWN };
+            self.pending -= self.pending.signum();
+            self.down = Some((key, now + Duration::from_millis(70)));
+        }
+        self.down.map(|(key, _)| key)
+    }
+
+    fn reset(&mut self) {
+        WHEEL_SUM.store(0, Ordering::Relaxed);
+        *self = Self::default();
+    }
+}
+
 /// Whether the player drives a vehicle (read from the title's memory).
 fn driving() -> bool {
     #[cfg(all(windows, target_arch = "x86_64", not(test)))]
@@ -1445,6 +1544,9 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+        /// F2 / ~ turned the automatic capture off.
+        capture_off: bool,
+        wheel_keys: WheelKeys,
     }
 
     impl Host {
@@ -1476,6 +1578,8 @@ mod host {
             self.mouse_last_poll = None;
             self.toggle_was_down = false;
             self.mouse_buttons.reset();
+            self.wheel_keys.reset();
+            camera_clear();
         }
     }
 
@@ -1559,25 +1663,44 @@ mod host {
                 unsafe { GetAsyncKeyState(vk) < 0 }
             };
 
-            // Toggle mouse-look lock with F2 (0x71, layout-independent) or
-            // VK_OEM_3 (0xC0, `` ` `` / `~` on US layouts).
+            camera_feel(mouse_sens(), mouse_invert_y());
+            // With the title's state known, the mouse is captured while the
+            // player is in the world with no menu up, and freed on menus, the
+            // map and the overlay; F2 / ~ turn that capture off and on.
+            // Another build: F2 / ~ lock it by hand, Esc / P free it.
+            let game = game_state();
             let toggle_down = key_down(0x71) || key_down(0xC0);
-            if toggle_down && !self.toggle_was_down {
-                let next = !self.mouse_locked;
-                self.set_mouse_locked(next, Some(hwnd));
-                self.just_locked = next;
-                self.mouse_look.reset();
-                tracing::info!(locked = next, "mouse look toggled");
-            }
+            let toggled = toggle_down && !self.toggle_was_down;
             self.toggle_was_down = toggle_down;
-
-            // Esc (0x1B) or P opens the pause menu and frees the mouse so the
-            // user is never trapped in mouse-look mode.
-            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
-                self.set_mouse_locked(false, Some(hwnd));
-                self.just_locked = false;
-                self.mouse_look.reset();
-                tracing::info!("mouse look unlocked (menu key)");
+            if game.known {
+                if toggled {
+                    self.capture_off = !self.capture_off;
+                    tracing::info!(capture = !self.capture_off, "mouse capture toggled (F2 / ~)");
+                }
+                let want = !self.capture_off && !game.menu && !overlay_captured();
+                if want != self.mouse_locked {
+                    self.set_mouse_locked(want, Some(hwnd));
+                    self.just_locked = want;
+                    self.mouse_look.reset();
+                    self.wheel_keys.reset();
+                    camera_clear();
+                }
+            } else {
+                if toggled {
+                    let next = !self.mouse_locked;
+                    self.set_mouse_locked(next, Some(hwnd));
+                    self.just_locked = next;
+                    self.mouse_look.reset();
+                    tracing::info!(locked = next, "mouse look toggled");
+                }
+                // Esc (0x1B) or P opens the pause menu and frees the mouse so
+                // the user is never trapped in mouse-look mode.
+                if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
+                    self.set_mouse_locked(false, Some(hwnd));
+                    self.just_locked = false;
+                    self.mouse_look.reset();
+                    tracing::info!("mouse look unlocked (menu key)");
+                }
             }
 
             let Some((c_left, c_top, c_right, c_bottom)) = client_rect_screen(hwnd) else {
@@ -1627,7 +1750,15 @@ mod host {
                         (0, 0)
                     }
                 };
-                if self.mouse_locked {
+                if self.mouse_locked && camera_hooked() && !game.wheel {
+                    // 1:1 camera: the counts go to the title's look input.
+                    camera_add(dx, dy);
+                    self.mouse_look.reset();
+                    (0.0, 0.0)
+                } else if self.mouse_locked {
+                    // The stick: no camera hook, or the weapon wheel is open
+                    // (the mouse picks its slots).
+                    camera_clear();
                     self.mouse_look
                         .step(dx, dy, dt, mouse_sens(), mouse_invert_y())
                 } else {
@@ -1647,14 +1778,26 @@ mod host {
             // The mouse buttons do what bindings.ini says (Mouse1 RT, Mouse2
             // LT, Mouse3 R3 by default).
             let side = self.mouse_locked || in_client;
+            let wheel_key = if self.mouse_locked { self.wheel_keys.poll(now) } else { None };
+            // In the weapon wheel a notch cycles the slot's items (RT up, LT
+            // down); elsewhere WheelUp / WheelDown are keys of bindings.ini.
+            let in_wheel = game.wheel && wheel_key.is_some();
             let held = |vk: u8| match vk {
                 0x01 => lmb,
                 0x02 => rmb,
                 0x04 => mmb,
                 0x05 | 0x06 => side && key_down(i32::from(vk)),
+                bindings::WHEEL_UP | bindings::WHEEL_DOWN => !in_wheel && wheel_key == Some(vk),
                 _ => false,
             };
             let mut pad = active_bindings().pad(held, driving());
+            if in_wheel {
+                if wheel_key == Some(bindings::WHEEL_UP) {
+                    pad.right_trigger = 1.0;
+                } else {
+                    pad.left_trigger = 1.0;
+                }
+            }
             pad.right_x = right_x;
             pad.right_y = right_y;
             pad

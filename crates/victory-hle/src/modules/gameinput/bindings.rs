@@ -22,8 +22,11 @@ pub(super) const DEFAULT: &str = "\
 # (or LShift, RShift, LCtrl, RCtrl, LAlt, RAlt), CapsLock, Up, Down, Left,
 # Right, Insert, Delete, Home, End, PageUp, PageDown, F3-F12,
 # Mouse1 (left), Mouse2 (right), Mouse3 (middle), Mouse4, Mouse5,
+# WheelUp, WheelDown (one short press per notch),
 # or a Windows virtual key code such as 0xA2.
-# F2 and ~ lock the mouse for looking; Esc and P free it.
+# The mouse is captured and turns the camera while you play; menus and the
+# map free it. F2 or ~ turn the capture off and on.
+# The wheel cycles the items of the slot picked in the weapon wheel (hold Tab).
 # Sensitivity multiplies mouse look (VICTORY_MOUSE_SENS, when set, wins).
 Sensitivity = 1.0
 
@@ -74,6 +77,10 @@ RB = Space
 # L3: horn
 LS = E
 ";
+
+/// The mouse wheel as two keys no keyboard has: each notch a short press.
+pub(super) const WHEEL_UP: u8 = 0x0E;
+pub(super) const WHEEL_DOWN: u8 = 0x0F;
 
 const BUTTONS: &[(&str, u32)] = &[
     ("A", A),
@@ -126,6 +133,8 @@ fn key(name: &str) -> Option<u8> {
         "MOUSE3" => 0x04,
         "MOUSE4" => 0x05,
         "MOUSE5" => 0x06,
+        "WHEELUP" => WHEEL_UP,
+        "WHEELDOWN" => WHEEL_DOWN,
         "BACKSPACE" | "BACK" => 0x08,
         "TAB" => 0x09,
         "ENTER" | "RETURN" => 0x0D,

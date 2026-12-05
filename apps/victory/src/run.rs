@@ -565,6 +565,13 @@ pub fn run(
         // hook is a function of ours of that signature that does not unwind.
         unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
     }
+    // The mouse turns the camera 1:1 with the PC keys (VICTORY_KBM_GTA=1;
+    // VICTORY_MOUSE_CAMERA=0 keeps it on the stand-in pad's right stick).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if execute {
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::install_mouse_camera(image.base()) };
+    }
     // Game speed below 15 fps (VICTORY_SIM_STEP_MAX_MS, off without it): the
     // simulation's longest step, 66.7 ms in the title, so that slow frames
     // do not slow the game down.

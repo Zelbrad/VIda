@@ -23,6 +23,9 @@
 
 #[cfg(windows)]
 pub mod console_insn;
+/// Entry hooks and call-site redirects in the title's code (from Darner).
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod callhook;
 pub mod constant_ring;
 mod crash;
 #[cfg(windows)]

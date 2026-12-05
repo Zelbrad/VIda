@@ -27,6 +27,8 @@ mod title_settings;
 mod title_cheats;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod title_seat;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod mouse_camera;
 pub mod bench;
 pub mod profiles;
 /// What the title's settings update calls first when the overlay's menu may
@@ -40,6 +42,17 @@ pub use title_settings::update_hook as title_settings_update_hook;
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
+#[cfg(all(windows, target_arch = "x86_64"))]
+/// Hooks the title's look input so the mouse turns the camera 1:1
+/// (`VICTORY_KBM_GTA=1`; `VICTORY_MOUSE_CAMERA=0` keeps the stick).
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet.
+pub unsafe fn install_mouse_camera(base: usize) {
+    // SAFETY: forwarded from the caller.
+    unsafe { mouse_camera::install(base) };
+}
+
 #[cfg(windows)]
 pub unsafe fn install_postfx(base: usize, size: usize) {
     let (vignette, dof) = victory_gpu::overlay::feed::set_postfx_callback(|v, d| {
