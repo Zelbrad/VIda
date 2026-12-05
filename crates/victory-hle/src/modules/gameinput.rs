@@ -21,6 +21,8 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod bindings;
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -85,6 +87,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 /// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
 /// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
 /// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
+#[allow(dead_code)]
 const GTA_BUTTONS: [(u8, u32); 26] = [
     (0x1B, MENU),           // Esc (also unlocks mouse look)
     (b'P', MENU),           // Pause / Map
@@ -166,6 +169,7 @@ fn mouse_sens() -> f32 {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
+            .or(active_bindings().sensitivity)
             .unwrap_or(1.0)
     });
     *SENS
@@ -304,7 +308,37 @@ fn fallback(keys: &[KeyState]) -> PadState {
     fallback_for(keys, gta_kbm())
 }
 
+/// The key bindings in use with `VICTORY_KBM_GTA=1` (`bindings.ini`); the
+/// tests use the default file's.
+fn active_bindings() -> &'static bindings::Bindings {
+    #[cfg(not(test))]
+    {
+        bindings::get()
+    }
+    #[cfg(test)]
+    {
+        static DEFAULTS: LazyLock<bindings::Bindings> = LazyLock::new(|| bindings::parse(bindings::DEFAULT).0);
+        &DEFAULTS
+    }
+}
+
+/// Whether the player drives a vehicle (read from the title's memory).
+fn driving() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64", not(test)))]
+    {
+        crate::title_seat::seat() == crate::title_seat::Seat::Driver
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64", not(test))))]
+    {
+        false
+    }
+}
+
 fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
+    if gta {
+        let held = |vk: u8| keys.iter().any(|k| bindings::same_key(vk, k.virtual_key));
+        return active_bindings().pad(held, driving());
+    }
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -1610,20 +1644,19 @@ mod host {
                 [key_down(0x01), key_down(0x02), key_down(0x04)],
                 self.mouse_locked || in_client,
             );
-            let mut pad = PadState {
-                right_x,
-                right_y,
-                ..Default::default()
+            // The mouse buttons do what bindings.ini says (Mouse1 RT, Mouse2
+            // LT, Mouse3 R3 by default).
+            let side = self.mouse_locked || in_client;
+            let held = |vk: u8| match vk {
+                0x01 => lmb,
+                0x02 => rmb,
+                0x04 => mmb,
+                0x05 | 0x06 => side && key_down(i32::from(vk)),
+                _ => false,
             };
-            if lmb {
-                pad.right_trigger = 1.0; // LMB: Shoot / Attack / Gas (RT)
-            }
-            if rmb {
-                pad.left_trigger = 1.0; // RMB: Aim / Brake-Reverse (LT)
-            }
-            if mmb {
-                pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
-            }
+            let mut pad = active_bindings().pad(held, driving());
+            pad.right_x = right_x;
+            pad.right_y = right_y;
             pad
         }
     }

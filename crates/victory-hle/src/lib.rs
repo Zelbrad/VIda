@@ -25,6 +25,8 @@ pub use title_pump::asked as title_pump_asked;
 mod title_settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod title_cheats;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod title_seat;
 pub mod bench;
 pub mod profiles;
 /// What the title's settings update calls first when the overlay's menu may
