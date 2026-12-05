@@ -2089,8 +2089,12 @@ impl Drop for HostAs {
     fn drop(&mut self) {
         STATS[14].fetch_sub(self.size, Ordering::Relaxed);
         // Defer GPU resource release past in-flight submissions; a BLAS's
-        // bytes are counted freed then too.
+        // bytes are counted freed then too. L13: a BLAS's buffer of a size class goes back to
+        // [`BLAS_POOL`] then, not released ([`blas_reuse`]).
         match self.memory.take() {
+            Some(memory) if self.kind == AsKind::Blas && blas_reuse() && blas_class(self.size) == self.size => {
+                retire((PooledBlas { buffer: Some(self.buffer.clone()), class: self.size }, memory))
+            }
             Some(memory) => retire((self.buffer.clone(), memory)),
             None => retire_resource(self.buffer.clone()),
         }
@@ -2099,6 +2103,75 @@ impl Drop for HostAs {
         }
     }
 }
+
+/// L13: whether BLAS buffers are reused (`VICTORY_HWRT_BLAS_REUSE`, on unless `0`; `0`: a new
+/// committed buffer each, as before). A BLAS's buffer, once every submission that could use it has
+/// finished ([`retire`]), waits in [`BLAS_POOL`] for a new BLAS of its size class. L12's timing:
+/// most of the batch flushes (45% of BLAS preparation in the city) was making those buffers.
+fn blas_reuse() -> bool {
+    crate::toggled!("VICTORY_HWRT_BLAS_REUSE")
+}
+
+/// The size class of a BLAS of `bytes`: 64 KiB steps up to 1 MiB, then eighths of the power of two
+/// above it (at most an eighth more memory than asked).
+fn blas_class(bytes: u64) -> u64 {
+    let b = bytes.max(64 << 10);
+    if b <= (1 << 20) {
+        b.next_multiple_of(64 << 10)
+    } else {
+        b.next_multiple_of((b.next_power_of_two() / 8).max(64 << 10))
+    }
+}
+
+/// Bytes of idle BLAS buffers kept at most; past it, those given back are let go.
+const BLAS_POOL_MOST: u64 = 256 << 20;
+
+struct BlasPool {
+    by_class: HashMap<u64, Vec<ID3D12Resource>>,
+    bytes: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded; under the pool's `Mutex`.
+unsafe impl Send for BlasPool {}
+
+static BLAS_POOL: Mutex<Option<BlasPool>> = Mutex::new(None);
+/// L13 counters: 0 BLAS buffers taken from the pool, 1 made, 2 given back, 3 let go (pool full).
+static BLAS_POOL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// An idle BLAS buffer of `class` bytes, if the pool holds one.
+fn blas_pool_take(class: u64) -> Option<ID3D12Resource> {
+    let mut pool = BLAS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = pool.as_mut()?;
+    let buffer = p.by_class.get_mut(&class)?.pop()?;
+    p.bytes -= class;
+    BLAS_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Some(buffer)
+}
+
+/// A BLAS buffer on its way back to [`BLAS_POOL`]: dropped (by [`retire`]) once every submission
+/// that could use it has finished.
+struct PooledBlas {
+    buffer: Option<ID3D12Resource>,
+    class: u64,
+}
+
+impl Drop for PooledBlas {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else { return };
+        let mut pool = BLAS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let p = pool.get_or_insert_with(|| BlasPool { by_class: HashMap::new(), bytes: 0 });
+        if p.bytes + self.class > BLAS_POOL_MOST {
+            BLAS_POOL_STATS[3].fetch_add(1, Ordering::Relaxed);
+            return; // released here, past the submissions already
+        }
+        p.bytes += self.class;
+        p.by_class.entry(self.class).or_default().push(buffer);
+        BLAS_POOL_STATS[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: as `BlasPool`.
+unsafe impl Send for PooledBlas {}
 
 struct ScratchPool {
     postbuild: ID3D12Resource,
@@ -2126,6 +2199,89 @@ struct DecodedIb {
     buffer: ID3D12Resource,
     gpu_va: u64,
     icount: u32,
+    /// L13: the shared upload slab it lies in ([`ib_slab_take`]), held while it lives.
+    _slab: Option<Arc<IbSlab>>,
+}
+
+/// L13: whether decoded meshlet index buffers share 1 MiB upload slabs (`VICTORY_HWRT_IB_SLABS`, on
+/// unless `0`; `0`: a committed upload buffer each, as before). L12's timing: a committed buffer
+/// each (a driver call, a 64 KiB placement unit zeroed) was half of all BLAS preparation in the city.
+fn ib_slabs() -> bool {
+    crate::toggled!("VICTORY_HWRT_IB_SLABS")
+}
+
+/// A persistently mapped upload buffer that decoded meshlet index buffers are cut from, in order;
+/// let go (past the submissions in flight) once no cached index buffer in it is left.
+struct IbSlab {
+    buffer: ID3D12Resource,
+    base: u64,
+    ptr: *mut u8,
+}
+
+// SAFETY: D3D12 resources are free-threaded; each byte range of `ptr` is written once, by the
+// thread that took it, before its index buffer is used.
+unsafe impl Send for IbSlab {}
+// SAFETY: as above.
+unsafe impl Sync for IbSlab {}
+
+impl Drop for IbSlab {
+    fn drop(&mut self) {
+        IB_SLAB_STATS[2].fetch_sub(1, Ordering::Relaxed);
+        retire_resource(self.buffer.clone());
+    }
+}
+
+const IB_SLAB_BYTES: u64 = 1 << 20;
+/// L13 counters: 0 slabs made, 1 index buffers placed in slabs, 2 slabs alive now.
+static IB_SLAB_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `bytes` (256-aligned) of the current slab, a new one made when it is full: the slab and the
+/// offset. `None` for one too big for a slab, or if a slab cannot be made.
+fn ib_slab_take(device: &ID3D12Device, bytes: u64) -> Option<(Arc<IbSlab>, u64)> {
+    if bytes > IB_SLAB_BYTES / 4 {
+        return None;
+    }
+    static CUR: Mutex<Option<(Arc<IbSlab>, u64)>> = Mutex::new(None);
+    let mut cur = CUR.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((slab, used)) = cur.as_mut()
+        && *used + bytes <= IB_SLAB_BYTES
+    {
+        let at = *used;
+        *used += bytes;
+        return Some((slab.clone(), at));
+    }
+    let mut res: Option<ID3D12Resource> = None;
+    // SAFETY: plain committed upload buffer, mapped for its life.
+    let slab = unsafe {
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: IB_SLAB_BYTES,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut res,
+            )
+            .ok()?;
+        let buffer = res?;
+        let mut ptr = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut ptr)).ok()?;
+        let base = buffer.GetGPUVirtualAddress();
+        Arc::new(IbSlab { buffer, base, ptr: ptr.cast::<u8>() })
+    };
+    IB_SLAB_STATS[0].fetch_add(1, Ordering::Relaxed);
+    IB_SLAB_STATS[2].fetch_add(1, Ordering::Relaxed);
+    *cur = Some((slab.clone(), bytes));
+    Some((slab, 0))
 }
 
 type MeshletKey = (u64, u32, u32, bool);
@@ -2396,13 +2552,23 @@ pub(crate) fn report_line(frames: f64) {
     );
     let u = |i: usize| PREP_US[i].load(Ordering::Relaxed) / 1000;
     tracing::info!(
-        "hardware RT BLAS prep, since the start (L12): quant24 vertex decode {} ms, meshlet index buffers {} ms,          refreshes of the title's buffers {} ms, index scans {} ms, batch flushes {} ms; of BLAS prep {} ms",
+        "hardware RT BLAS prep, since the start (L12): quant24 vertex decode {} ms, meshlet index buffers {} ms, refreshes of the title's buffers {} ms, index scans {} ms, batch flushes {} ms; of BLAS prep {} ms; (L13) index slabs made {} ({} alive, 1 MB each), index buffers in slabs {} (VICTORY_HWRT_IB_SLABS={}); BLAS buffers taken again {}, made {}, given back {}, let go {}, idle {} MB (VICTORY_HWRT_BLAS_REUSE={})",
         u(0),
         u(1),
         u(2),
         u(3),
         u(4),
         s(12) / 1000,
+        IB_SLAB_STATS[0].load(Ordering::Relaxed),
+        IB_SLAB_STATS[2].load(Ordering::Relaxed),
+        IB_SLAB_STATS[1].load(Ordering::Relaxed),
+        u8::from(ib_slabs()),
+        BLAS_POOL_STATS[0].load(Ordering::Relaxed),
+        BLAS_POOL_STATS[1].load(Ordering::Relaxed),
+        BLAS_POOL_STATS[2].load(Ordering::Relaxed),
+        BLAS_POOL_STATS[3].load(Ordering::Relaxed),
+        BLAS_POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |p| p.bytes >> 20),
+        u8::from(blas_reuse()),
     );
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
     let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
@@ -3043,16 +3209,27 @@ impl HwRtManager {
             // (4 MB, some 20,000 instances: one that grows takes a new buffer, and lists in flight
             // may read the slot that names it by then, before it is built.)
             need.next_power_of_two().max(4 << 20)
+        } else if blas_reuse() {
+            blas_class(need)
         } else {
             need
         };
-        let buffer = create_default_buffer(
-            &self.device,
-            alloc_size,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )
-        .ok()?;
+        let pooled = if kind == AsKind::Blas && blas_reuse() { blas_pool_take(alloc_size) } else { None };
+        let buffer = match pooled {
+            Some(buffer) => buffer,
+            None => {
+                if kind == AsKind::Blas && blas_reuse() {
+                    BLAS_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+                }
+                create_default_buffer(
+                    &self.device,
+                    alloc_size,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+                .ok()?
+            }
+        };
         name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3236,46 +3413,63 @@ impl HwRtManager {
             decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let width = (bytes.len() as u64).max(256).next_multiple_of(256);
-        let mut res: Option<ID3D12Resource> = None;
-        // SAFETY: plain committed UPLOAD buffer creation + one-shot fill + Unmap.
-        let entry = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_UPLOAD,
-                        ..Default::default()
-                    },
-                    D3D12_HEAP_FLAG_NONE,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: width,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        ..Default::default()
-                    },
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut res,
-                )
-                .ok()?;
-            let buffer = res?;
-            let mut ptr = std::ptr::null_mut();
-            buffer.Map(0, None, Some(&mut ptr)).ok()?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-            buffer.Unmap(0, None);
-            let gpu_va = buffer.GetGPUVirtualAddress();
-            Arc::new(DecodedIb {
-                buffer,
-                gpu_va,
+        // L13: in a shared slab; charged its own bytes, not a placement unit.
+        let slabbed = if ib_slabs() { ib_slab_take(&self.device, width) } else { None };
+        let (entry, charge) = if let Some((slab, at)) = slabbed {
+            // SAFETY: `[at, at + width)` of the mapped slab is this thread's alone.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), slab.ptr.add(at as usize), bytes.len()) };
+            IB_SLAB_STATS[1].fetch_add(1, Ordering::Relaxed);
+            let entry = Arc::new(DecodedIb {
+                buffer: slab.buffer.clone(),
+                gpu_va: slab.base + at,
                 icount: decoded_icount,
-            })
+                _slab: Some(slab),
+            });
+            (entry, width)
+        } else {
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed UPLOAD buffer creation + one-shot fill + Unmap.
+            let entry = unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_UPLOAD,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: width,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut res,
+                    )
+                    .ok()?;
+                let buffer = res?;
+                let mut ptr = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut ptr)).ok()?;
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+                buffer.Unmap(0, None);
+                let gpu_va = buffer.GetGPUVirtualAddress();
+                Arc::new(DecodedIb {
+                    buffer,
+                    gpu_va,
+                    icount: decoded_icount,
+                    _slab: None,
+                })
+            };
+            // A committed buffer uses a whole D3D12 placement unit even when
+            // its useful data is only a few hundred bytes.
+            let charge = width.next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
+            (entry, charge)
         };
-        // A committed buffer uses a whole D3D12 placement unit even when
-        // its useful data is only a few hundred bytes.
-        let charge = width.next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
         let (entry, retired) = {
             let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.get(&key, frame) {
