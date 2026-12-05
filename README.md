@@ -19,8 +19,7 @@ VIda RT is VIda with the game's own ray-traced light, shadows and reflections, r
 the graphics card's RT hardware (DirectX Raytracing 1.1). New in 2.0: smoother in the city,
 PC keyboard and mouse (the mouse turns the camera; keys in `bindings.ini`), W and S drive,
 and less memory. Get it from the **[VIda RT 2.0 release](../../releases/tag/rt-v2.0)** and
-read **[README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)**. It needs 32 GB of RAM, a big
-page file and an AMD Radeon RX 9000 card.
+read **[README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)**.
 
 The older VIda without ray tracing (v1.2, [README-VIda.md](README-VIda.md)) stays on the
 [releases page](../../releases/tag/v1.2) but is no longer updated.
