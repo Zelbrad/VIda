@@ -14,12 +14,6 @@ From 2.0 on, this is the main VIda download.**
 
 https://github.com/user-attachments/assets/2d82df80-8a9a-4d67-baeb-c4782b667dcd
 
-**A full mission (11 minutes, recorded with v1.0 while playing), on Vimeo:**
-
-[![VIda-RT: a full mission](https://i.vimeocdn.com/video/2234021130-321ea4926aa5c0e86bdb8863ffe5f32b961bf73caf8d7650b33c08c11655e58a-d_1280?region=us)](https://vimeo.com/1252779244)
-
-**▶ Click the picture to watch the full mission.**
-
 VIda RT is VIda (an everyday play build of ReVIctory) with ray tracing turned on. It is not
 a filter or an added effect. The game's ray-traced light, shadows and reflections are the
 console's own, translated to DirectX Raytracing 1.1 so that they run on the RT hardware of
