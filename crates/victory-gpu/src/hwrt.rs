@@ -1099,6 +1099,20 @@ fn blas_budget_share() -> u64 {
 }
 
 fn blas_budget(local: u64) -> u64 {
+    // L12: `VICTORY_HWRT_BLAS_BUDGET_MB` (256..8192) sets it outright, past the 1536 MB cap:
+    // in the city the cap was full and hundreds of evicted BLASes were built again every few
+    // seconds while the card had gigabytes free.
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    if let Some(mb) = *MB.get_or_init(|| {
+        let mb = std::env::var("VICTORY_HWRT_BLAS_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&m| (256..=8192).contains(&m));
+        tracing::info!(?mb, "hwrt: BLAS budget set outright (VICTORY_HWRT_BLAS_BUDGET_MB)");
+        mb
+    }) {
+        return mb << 20;
+    }
     (local / 100 * blas_budget_share()).clamp(BLAS_BUDGET_LEAST, BLAS_BUDGET_MOST)
 }
 
@@ -2271,6 +2285,20 @@ unsafe impl Send for HwRtManager {}
 unsafe impl Sync for HwRtManager {}
 
 static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// Where BLAS preparation's CPU time goes (L12, microseconds since the start): 0 quant24 vertex
+/// decode, 1 meshlet index buffers (cached or decoded), 2 shadow refreshes of the title's
+/// buffers (vertices, indices, transforms), 3 index scans for the largest index, 4 the batch
+/// flushes (staging upload and the builds recorded).
+static PREP_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Runs `f`, adding its time to [`PREP_US`]`[i]`.
+#[inline]
+fn prep_timed<R>(i: usize, f: impl FnOnce() -> R) -> R {
+    let t = std::time::Instant::now();
+    let r = f();
+    PREP_US[i].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    r
+}
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
@@ -2365,6 +2393,16 @@ pub(crate) fn report_line(frames: f64) {
         s(12) / 1000,
         s(13) / 1000,
         s(14) >> 20,
+    );
+    let u = |i: usize| PREP_US[i].load(Ordering::Relaxed) / 1000;
+    tracing::info!(
+        "hardware RT BLAS prep, since the start (L12): quant24 vertex decode {} ms, meshlet index buffers {} ms,          refreshes of the title's buffers {} ms, index scans {} ms, batch flushes {} ms; of BLAS prep {} ms",
+        u(0),
+        u(1),
+        u(2),
+        u(3),
+        u(4),
+        s(12) / 1000,
     );
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
     let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
@@ -3889,11 +3927,11 @@ impl HwRtManager {
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
                 if stage.len() >= (16 << 20) {
-                    self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+                    prep_timed(4, || self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work));
                 }
             }
         }
-        self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+        prep_timed(4, || self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work));
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -3980,7 +4018,7 @@ impl HwRtManager {
         // or the title's buffer on the card.
         let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT {
             let Some((vb_off, bias, scale, swizzle, first_pos)) =
-                decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)
+                prep_timed(0, || decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage))
             else {
                 static BAD_Q24: AtomicU64 = AtomicU64::new(0);
                 if BAD_Q24.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -4033,7 +4071,7 @@ impl HwRtManager {
                 .saturating_add(fmt_sz.max(vstride))
                 .max(16);
             let sh = crate::shadow::find(vertex_buffer, vbytes)?;
-            sh.refresh(list, vertex_buffer, vbytes);
+            prep_timed(2, || sh.refresh(list, vertex_buffer, vbytes));
             list.keep(&sh.buffer);
             let host_vb = sh.gpu(vertex_buffer);
             if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
@@ -4048,6 +4086,7 @@ impl HwRtManager {
             }
             // Decoded on the CPU: triangles out of range are `0,0,0`
             // ([`sane_triangle`]).
+            let ib_started = std::time::Instant::now();
             let decoded = if !b.is_rehydrate {
                 // Dynamic/skinned BLASes rebuild every frame with the same
                 // immutable meshlet IB: cache the decoded buffer once.
@@ -4064,6 +4103,7 @@ impl HwRtManager {
                     },
                 )
             };
+            PREP_US[1].fetch_add(ib_started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let Some((ib, decoded_icount)) = decoded else {
                 static BAD_MIB: AtomicU64 = AtomicU64::new(0);
                 if BAD_MIB.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -4092,7 +4132,7 @@ impl HwRtManager {
                 let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
                 let ibytes = u64::from(icount).saturating_mul(isize).max(4);
                 let sh = crate::shadow::find(index_buffer, ibytes)?;
-                sh.refresh(list, index_buffer, ibytes);
+                prep_timed(2, || sh.refresh(list, index_buffer, ibytes));
                 list.keep(&sh.buffer);
                 let host_ib = sh.gpu(index_buffer);
                 if host_ib == 0 || !host_ib.is_multiple_of(isize) {
@@ -4114,7 +4154,7 @@ impl HwRtManager {
                 let scanned_max = if let Some(m) = cached_max {
                     Some(m)
                 } else {
-                    TITLE_SCRATCH.with(|cell| {
+                    prep_timed(3, || TITLE_SCRATCH.with(|cell| {
                         let mut scratch = cell.borrow_mut();
                         let raw_ib = &mut scratch[0];
                         let out = if read_title_into(index_buffer, ibytes, raw_ib) {
@@ -4140,7 +4180,7 @@ impl HwRtManager {
                         };
                         trim_scratch(raw_ib);
                         out
-                    })
+                    }))
                 };
                 if let Some(max_idx) = scanned_max
                     && max_idx >= vertex_count
@@ -4153,7 +4193,7 @@ impl HwRtManager {
                         && let Some(sh_exp) = crate::shadow::find(vertex_buffer, exp_bytes)
                         && sh_exp.gpu(vertex_buffer) == host_vb
                     {
-                        sh_exp.refresh(list, vertex_buffer, exp_bytes);
+                        prep_timed(2, || sh_exp.refresh(list, vertex_buffer, exp_bytes));
                         list.keep(&sh_exp.buffer);
                         eff_vc = exp_vc;
                     } else {
@@ -4227,7 +4267,7 @@ impl HwRtManager {
             tx_off
         } else if transform3x4 != 0 {
             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
-                sh.refresh(list, transform3x4, 48);
+                prep_timed(2, || sh.refresh(list, transform3x4, 48));
                 list.keep(&sh.buffer);
                 let tx = sh.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
