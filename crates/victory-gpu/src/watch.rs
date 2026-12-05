@@ -3690,7 +3690,7 @@ fn hot_rest() -> std::time::Duration {
     }
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ms = *MS.get_or_init(|| {
-        std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(1000)
+        std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200).min(1000)
     });
     if ms == 0 || !port_guard() {
         return std::time::Duration::ZERO;
@@ -5617,6 +5617,31 @@ pub fn writing(at: usize, len: usize) {
     crate::descriptor::host::remapped(at, len);
 }
 
+/// DirectStorage wrote `[at, at + len)` at a plain address (not through a page list): a placed
+/// texture bound at ANOTHER view of the same physical pages changed too, with no descriptor
+/// written, and is refreshed only if that view's range reaches the next texture pass. Each
+/// other view of the written bytes is noted (`descriptor::host::remapped`), only the bytes
+/// written, so an unrelated texture sharing the rest of the page is not requeued.
+/// `VICTORY_ALIAS_TEXTURE_WRITES` (on unless `0`). Darner 0839189 (its `stream_written`).
+pub fn stream_aliases_written(at: usize, len: usize) {
+    const K64: usize = 64 << 10;
+    if len == 0 || !crate::toggled!("VICTORY_ALIAS_TEXTURE_WRITES") {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut page = at / K64 * K64;
+    while page < end {
+        let offset = at.saturating_sub(page);
+        let bytes = (end - page).min(K64) - offset;
+        for other in crate::inplace::pages_of(page) {
+            if other != page {
+                crate::descriptor::host::remapped(other + offset, bytes);
+            }
+        }
+        page += K64;
+    }
+}
+
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
 pub struct KernelWrite(usize, usize);
@@ -6134,12 +6159,73 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// is done ([`Remapping`]) no refresh guards what is there: one that did
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
+/// Runs `f`, a page-mapping copy of the runtime's (`map_aliases`, `map_aliases_later`): the
+/// ranges [`title_memory_unmapping`] is told in it on this thread leave the ray tracing's tables
+/// once, at its end, before the call returns to the title (`crate::hwrt::freed_gathered`).
+/// Darner 7a9d3fd.
+pub fn title_memory_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    let _freed = FreedGathered::begin();
+    f()
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// While [`title_memory_freed_gathered`] runs on this thread (how deep), the ranges
+    /// [`title_memory_unmapping`] was told, for the ray tracing's tables at its end at once.
+    static FREED: std::cell::RefCell<(usize, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// [`FREED`] for the time it lives; the outermost hands the ranges to the ray tracing as it
+/// goes, after the copy's changes and before its call returns to the title.
+#[cfg(windows)]
+struct FreedGathered(bool);
+
+#[cfg(windows)]
+impl FreedGathered {
+    fn begin() -> Self {
+        let on = crate::hwrt::requested() && crate::hwrt::freed_gathered();
+        if on {
+            FREED.with(|f| f.borrow_mut().0 += 1);
+        }
+        Self(on)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FreedGathered {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let freed = FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            f.0 -= 1;
+            if f.0 == 0 { std::mem::take(&mut f.1) } else { Vec::new() }
+        });
+        if !freed.is_empty() {
+            crate::hwrt::title_memory_freed_many(&freed);
+        }
+    }
+}
+
 pub fn title_memory_unmapping(at: usize, len: usize) {
     note_our_write(at, len);
     crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     crate::texback::remapped(at, len);
+    // Inside a page-mapping copy: at its end, with the rest of its ranges.
     #[cfg(windows)]
-    if crate::hwrt::requested() {
+    if crate::hwrt::requested()
+        && len != 0
+        && !FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            let inside = f.0 > 0;
+            if inside {
+                f.1.push((at as u64, len as u64));
+            }
+            inside
+        })
+    {
         crate::hwrt::title_memory_freed(at, len);
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));

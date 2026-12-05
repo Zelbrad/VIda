@@ -577,6 +577,7 @@ pub const MAP_CURSOR_NORM: Site = Site {
 
 pub const MAP_CURSOR_RSI_HELPER_OFF: usize = 0x0b;
 pub const MAP_CURSOR_RDI_HELPER_OFF: usize = 0x15;
+pub const MAP_CURSOR_RCX_XMM6_HELPER_OFF: usize = 0x26;
 pub const MAP_CURSOR_DATA_WH_OFF: usize = 0x40;
 
 /// `+0x2324770..+0x23247b0` (`FUN_142324770` + trailing `int3` padding, 64 B):
@@ -650,6 +651,15 @@ pub const MAP_CURSOR_HOVER_PHYS: Site = Site {
     bytes: &[0xc5, 0xfb, 0x10, 0x86, 0x40, 0x01, 0x00, 0x00], // vmovsd xmm0, [rsi+0x140]
 };
 
+/// `+0x232415d` inside `FUN_142324150`: reads cursor position into `xmm6`
+/// when clicking the map to place or toggle a waypoint/marker (`FUN_1422da890`).
+/// Patched to compute physical `[rcx + 0xa8] * (W, H)` into `xmm6`.
+pub const MAP_CURSOR_MARKER_PHYS: Site = Site {
+    at: 0x232415d,
+    what: "pause-map cursor physical marker click",
+    bytes: &[0xc5, 0xfb, 0x10, 0xb1, 0x40, 0x01, 0x00, 0x00], // vmovsd xmm6, [rcx+0x140]
+};
+
 /// Affine transform `(inv_scale, off_x, off_y)` mapping physical map pixel
 /// coordinates `(px, py)` into the centered `3840x2160` `fwuiSafeZone` local
 /// coordinates `(ux, uy) = (px * inv_scale + off_x, py * inv_scale + off_y)`
@@ -684,6 +694,12 @@ pub fn map_cursor_norm_code(width: u32, height: u32) -> Vec<u8> {
     // +0x15: helper_rdi_phys: xmm0 = [rdi+0xa8] * (W, H)
     c.extend([0xc5, 0xfb, 0x10, 0x87, 0xa8, 0x00, 0x00, 0x00]); // vmovsd xmm0, [rdi+0xa8]
     c.extend([0xc5, 0xf8, 0x59, 0x05]); // vmulps xmm0, xmm0, [rip+data_wh]
+    c.extend(rel(data_wh, at + c.len() + 4));
+    c.push(0xc3); // ret
+    assert_eq!(c.len(), MAP_CURSOR_RCX_XMM6_HELPER_OFF);
+    // +0x26: helper_rcx_xmm6_phys: xmm6 = [rcx+0xa8] * (W, H) (lanes 2..3 zeroed)
+    c.extend([0xc5, 0xfb, 0x10, 0xb1, 0xa8, 0x00, 0x00, 0x00]); // vmovsd xmm6, [rcx+0xa8]
+    c.extend([0xc5, 0xc8, 0x59, 0x35]); // vmulps xmm6, xmm6, [rip+data_wh]
     c.extend(rel(data_wh, at + c.len() + 4));
     c.push(0xc3); // ret
     assert!(c.len() <= MAP_CURSOR_DATA_WH_OFF);
@@ -1009,18 +1025,21 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
                     && matches(base, size, &MAP_CURSOR_GET_PHYS) == Patched::Done
                     && matches(base, size, &MAP_CURSOR_UNPROJECT_PHYS) == Patched::Done
                     && matches(base, size, &MAP_CURSOR_HOVER_PHYS) == Patched::Done
+                    && matches(base, size, &MAP_CURSOR_MARKER_PHYS) == Patched::Done
             };
             if map_ok {
                 let label = format!("{w}x{h} (inv={inv_scale:.4}, off=({off_x:.1},{off_y:.1}))");
                 let rdi_helper = MAP_CURSOR_NORM.at + MAP_CURSOR_RDI_HELPER_OFF;
                 let rsi_helper = MAP_CURSOR_NORM.at + MAP_CURSOR_RSI_HELPER_OFF;
+                let rcx_xmm6_helper = MAP_CURSOR_NORM.at + MAP_CURSOR_RCX_XMM6_HELPER_OFF;
                 asked.push((&MAP_CURSOR_NORM, map_cursor_norm_code(w, h), label.clone()));
                 asked.push((&MAP_CURSOR_NORM_TO_PX, map_cursor_norm_to_px_code(inv_scale, off_x, off_y), label.clone()));
                 asked.push((&MAP_CURSOR_SET_UI, map_cursor_set_ui_code(), label.clone()));
                 asked.push((&MAP_CURSOR_PASS_PHYS, map_cursor_pass_phys_code(), label.clone()));
                 asked.push((&MAP_CURSOR_GET_PHYS, map_cursor_call_phys_code(MAP_CURSOR_GET_PHYS.at, rdi_helper), label.clone()));
                 asked.push((&MAP_CURSOR_UNPROJECT_PHYS, map_cursor_call_phys_code(MAP_CURSOR_UNPROJECT_PHYS.at, rdi_helper), label.clone()));
-                asked.push((&MAP_CURSOR_HOVER_PHYS, map_cursor_call_phys_code(MAP_CURSOR_HOVER_PHYS.at, rsi_helper), label));
+                asked.push((&MAP_CURSOR_HOVER_PHYS, map_cursor_call_phys_code(MAP_CURSOR_HOVER_PHYS.at, rsi_helper), label.clone()));
+                asked.push((&MAP_CURSOR_MARKER_PHYS, map_cursor_call_phys_code(MAP_CURSOR_MARKER_PHYS.at, rcx_xmm6_helper), label));
             } else {
                 tracing::warn!("resolution: skipping pause-map cursor patches (one or more sites differ)");
             }
@@ -1521,6 +1540,7 @@ mod tests {
             const HARNESS_SET_UI_OFF: usize = 0x600;
             const HARNESS_RDI_OFF: usize = 0x680;
             const HARNESS_RSI_OFF: usize = 0x700;
+            const HARNESS_RCX_XMM6_OFF: usize = 0x780;
 
             // Mock FUN_1423247b0(rcx: *mut f32, xmm1: f32): writes *rcx = xmm1; ret.
             let mock_set_prop: [u8; 5] = [0xc5, 0xfa, 0x11, 0x09, 0xc3]; // vmovss [rcx], xmm1 ; ret
@@ -1568,12 +1588,28 @@ mod tests {
             h_rsi.extend([0x48, 0x83, 0xc4, 0x20, 0x5e, 0xc3]); // add rsp, 0x20 ; pop rsi ; ret
             std::ptr::copy_nonoverlapping(h_rsi.as_ptr(), page.add(HARNESS_RSI_OFF), h_rsi.len());
 
+            // Harness for helper_rcx_xmm6_phys: fn(controller: *const u8, out_xmm6: *mut [f32; 4])
+            // Preserves callee-saved xmm6, poisons it first to verify upper lanes are zeroed,
+            // invokes helper_rcx_xmm6_phys, and stores all 4 lanes to *rdx.
+            let mut h_rcx6 = Vec::new();
+            h_rcx6.extend([0x48, 0x83, 0xec, 0x38]); // sub rsp, 0x38
+            h_rcx6.extend([0xc5, 0xf8, 0x11, 0x74, 0x24, 0x20]); // vmovups [rsp+0x20], xmm6
+            h_rcx6.extend([0xc5, 0xc9, 0x76, 0xf6]); // vpcmpeqd xmm6, xmm6, xmm6 (poison all 128 bits)
+            let c_rcx6 = HARNESS_RCX_XMM6_OFF + h_rcx6.len();
+            h_rcx6.push(0xe8); // call helper_rcx_xmm6_phys
+            h_rcx6.extend(rel(NORM_OFF + MAP_CURSOR_RCX_XMM6_HELPER_OFF, c_rcx6 + 5));
+            h_rcx6.extend([0xc5, 0xf8, 0x11, 0x32]); // vmovups [rdx], xmm6
+            h_rcx6.extend([0xc5, 0xf8, 0x10, 0x74, 0x24, 0x20]); // vmovups xmm6, [rsp+0x20]
+            h_rcx6.extend([0x48, 0x83, 0xc4, 0x38, 0xc3]); // add rsp, 0x38 ; ret
+            std::ptr::copy_nonoverlapping(h_rcx6.as_ptr(), page.add(HARNESS_RCX_XMM6_OFF), h_rcx6.len());
+
             let fn_norm: extern "C" fn(*const u8, *mut [f32; 2]) = std::mem::transmute(page.add(NORM_OFF));
             let fn_norm_to_px: extern "C" fn(usize, *mut [f32; 2], *const [f32; 2]) =
                 std::mem::transmute(page.add(NORM_TO_PX_OFF));
             let fn_set_ui: extern "C" fn(*mut u8, *mut [f32; 4]) = std::mem::transmute(page.add(HARNESS_SET_UI_OFF));
             let fn_rdi: extern "C" fn(*const u8, *mut [f32; 2]) = std::mem::transmute(page.add(HARNESS_RDI_OFF));
             let fn_rsi: extern "C" fn(*const u8, *mut [f32; 2]) = std::mem::transmute(page.add(HARNESS_RSI_OFF));
+            let fn_rcx6: extern "C" fn(*const u8, *mut [f32; 4]) = std::mem::transmute(page.add(HARNESS_RCX_XMM6_OFF));
 
             let approx = |a: f32, b: f32| (a - b).abs() < 1e-2;
             let cases = [
@@ -1620,6 +1656,12 @@ mod tests {
                 let mut rsi_px = [0.0f32; 2];
                 fn_rsi(controller.as_ptr(), &mut rsi_px);
                 assert!(approx(rsi_px[0], expected_px[0]) && approx(rsi_px[1], expected_px[1]));
+
+                let mut marker_xmm6 = [-1.0f32; 4];
+                fn_rcx6(controller.as_ptr(), &mut marker_xmm6);
+                assert!(approx(marker_xmm6[0], expected_px[0]) && approx(marker_xmm6[1], expected_px[1]));
+                assert_eq!(marker_xmm6[2], 0.0);
+                assert_eq!(marker_xmm6[3], 0.0);
             }
 
             VirtualFree(page.cast(), 0, MEM_RELEASE);

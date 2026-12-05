@@ -2020,12 +2020,56 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
+    /// Set by `execute_copy` when this `HostAs` is aliased to a second console VA. For a TLAS,
+    /// `alloc_or_reuse_as` checks this instead of `Arc::strong_count == 1`, so two THIN threads
+    /// overlapping in `execute_tlas` reuse the same TLAS buffer, not an unbuilt new one whose
+    /// views are swapped in while earlier frames trace the old one (device removed). Darner 353404b.
+    copied: std::sync::atomic::AtomicBool,
+    /// Set when the list that records a build into it is submitted ([`HostList::at_submit`]);
+    /// until then no refit reads it as its source ([`refit_sources_built`]). An `Arc` of its
+    /// own, so that the submit hook does not count as a holder of the entry
+    /// (`Arc::strong_count` decides reuse). Darner 78cff43.
+    built: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HostAs {}
 // SAFETY: as above.
 unsafe impl Sync for HostAs {}
+
+/// Whether a refit reads only a source whose build has been submitted
+/// (`VICTORY_HW_RT_REFIT_BUILT`, on unless `0`; `0`: any source in the map, as before). Darner 78cff43.
+///
+/// An entry is in the map from when its build is recorded, but lists are recorded on several
+/// threads and submitted in the title's order, so a refit could name a source whose build was in
+/// a list submitted after the refit's, or in one never submitted. The refit then read whatever
+/// the source's memory held. Such a request is built anew instead, as one that matches no source.
+fn refit_sources_built() -> bool {
+    let on = crate::toggled!("VICTORY_HW_RT_REFIT_BUILT");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(on, "hwrt: refits only from sources already sent (VICTORY_HW_RT_REFIT_BUILT)")
+    });
+    on
+}
+
+/// Whether a refit may read `src` ([`refit_sources_built`]). Counts the refits built anew
+/// instead, and logs the first eight and then every power of two.
+fn source_built(src: &HostAs) -> bool {
+    if !refit_sources_built() || src.built.load(Ordering::Acquire) {
+        return true;
+    }
+    static UNBUILT: AtomicU64 = AtomicU64::new(0);
+    let n = UNBUILT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            refits = n,
+            source = format_args!("{:#x}", src.gpu_va),
+            "hwrt: a refit's source not built yet (its build not sent): built anew instead (VICTORY_HW_RT_REFIT_BUILT)"
+        );
+    }
+    false
+}
 
 impl Drop for HostAs {
     fn drop(&mut self) {
@@ -2139,9 +2183,9 @@ impl<T> MeshletCache<T> {
         retired
     }
 
-    fn forget(&mut self, lo: u64, hi: u64) -> Vec<T> {
+    fn forget(&mut self, gone: impl Fn(u64) -> bool) -> Vec<T> {
         self.generation = self.generation.wrapping_add(1);
-        self.entries.extract_if(|&(va, ..), _| lo <= va && va < hi)
+        self.entries.extract_if(|&(va, ..), _| gone(va))
             .map(|(_, entry)| {
                 self.bytes -= entry.bytes;
                 entry.value
@@ -2689,6 +2733,9 @@ impl HwRtManager {
             num_descs: 0,
             refs: Mutex::new(None),
             memory: None,
+            copied: std::sync::atomic::AtomicBool::new(false),
+            // Built above, and waited for.
+            built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }))
     }
 
@@ -2943,7 +2990,11 @@ impl HwRtManager {
                         && existing.update_scratch == update_scratch
                         && existing.num_descs == num_descs
                         && existing.geom_keys == geom_keys))
-                && Arc::strong_count(existing) == 1
+                && if kind == AsKind::Tlas {
+                    !existing.copied.load(Ordering::Acquire)
+                } else {
+                    Arc::strong_count(existing) == 1
+                }
             {
                 return Some(existing.clone());
             }
@@ -2980,9 +3031,21 @@ impl HwRtManager {
             num_descs,
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            copied: std::sync::atomic::AtomicBool::new(false),
+            built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            if kind == AsKind::Tlas
+                && !force_new
+                && !tlas_fresh()
+                && let Some(existing) = map.get(&console_va)
+                && existing.kind == AsKind::Tlas
+                && existing.size >= need
+                && !existing.copied.load(Ordering::Acquire)
+            {
+                return Some(existing.clone());
+            }
             map.insert(console_va, entry.clone());
         }
         if kind == AsKind::Blas {
@@ -3258,6 +3321,13 @@ impl HwRtManager {
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
+        let built: Vec<Arc<std::sync::atomic::AtomicBool>> =
+            wave.iter().map(|r| r.dest_as.built.clone()).collect();
+        list.at_submit(move || {
+            for b in &built {
+                b.store(true, Ordering::Release);
+            }
+        });
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
@@ -3420,6 +3490,7 @@ impl HwRtManager {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
                         && src_entry.kind == AsKind::Blas
+                        && source_built(src_entry)
                         && src_entry.allow_update
                         && src_entry.update_scratch > 0
                         && (cur_base_flags & !ALLOW_COMPACT)
@@ -4628,9 +4699,10 @@ impl HwRtManager {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
                 is_blas = existing.kind == AsKind::Blas;
-                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
-                // so a future build/update at `src` allocates a fresh buffer without
-                // mutating `dest`!
+                existing.copied.store(true, Ordering::Release);
+                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `copied`
+                // (TLAS) or `Arc::strong_count` (BLAS) so a future build/update
+                // at `src` allocates a fresh buffer without mutating `dest`!
                 if is_blas {
                     self.show_copy(list, dest, src);
                 }
@@ -5060,43 +5132,82 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
 /// the title frees or unmaps that memory.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
-    if len == 0 || !requested() {
+    title_memory_freed_many(&[(at as u64, len as u64)]);
+}
+
+/// Whether a page-mapping copy's unmapped ranges reach [`title_memory_freed_many`]
+/// once at its end (`VICTORY_HW_RT_FREED_GATHERED`, on unless `0`) rather than a page at a
+/// time. Each call walks every table here under their locks: a page at a time that was 97% of
+/// the title's page-mapping copies in Darner's measurements (about 80 us a page, calls of
+/// 400-7,000 pages taking 20-105 ms on the title's thread while driving), growing with the
+/// tables. Darner 7a9d3fd.
+pub(crate) fn freed_gathered() -> bool {
+    crate::toggled!("VICTORY_HW_RT_FREED_GATHERED")
+}
+
+/// `ranges` (`(address, length)`, in any order) joined, in order.
+fn joined_spans(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> =
+        ranges.iter().filter(|r| r.1 != 0).map(|&(at, len)| (at, at.saturating_add(len))).collect();
+    spans.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (lo, hi) in spans {
+        match joined.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => joined.push((lo, hi)),
+        }
+    }
+    joined
+}
+
+/// Whether `va` is inside one of `spans` (joined, in order).
+fn in_spans(spans: &[(u64, u64)], va: u64) -> bool {
+    let i = spans.partition_point(|s| s.1 <= va);
+    spans.get(i).is_some_and(|s| s.0 <= va)
+}
+
+/// [`title_memory_freed`] of many ranges: each table walked once for all.
+pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
+    if !requested() {
+        return;
+    }
+    let spans = joined_spans(ranges);
+    if spans.is_empty() {
         return;
     }
     let Some(mgr) = manager() else { return };
-    let lo = at as u64;
-    let hi = lo.saturating_add(len as u64);
+    let gone = |va: u64| in_spans(&spans, va);
     // Fast-path with shared read locks so streaming unmaps of unrelated pages
     // (textures/audio/scratch) never contend on write locks with TLAS/BLAS prep.
     let mut removed = {
-        let has = mgr.as_map.read().unwrap_or_else(|e| e.into_inner()).keys().any(|&va| lo <= va && va < hi);
+        let has = mgr.as_map.read().unwrap_or_else(|e| e.into_inner()).keys().any(|&va| gone(va));
         if has {
             let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
             let before = map.len();
-            map.retain(|&va, _| !(lo <= va && va < hi));
+            map.retain(|&va, _| !gone(va));
             before - map.len()
         } else {
             0
         }
     };
     if removed > 0 {
-        mgr.hide(|va| lo <= va && va < hi);
+        mgr.hide(gone);
     }
     // Requests waiting for a structure there go with it.
-    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
+    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !gone(va));
     // Nor are those evicted built again.
-    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
+    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(gone);
     let has_decoded = mgr
         .decoded_ibs
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .entries
         .keys()
-        .any(|&(ib_va, ..)| lo <= ib_va && ib_va < hi);
+        .any(|&(ib_va, ..)| gone(ib_va));
     if has_decoded {
         let stale = {
             let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-            ibs.forget(lo, hi)
+            ibs.forget(gone)
         };
         drop(stale);
     }
@@ -5105,10 +5216,10 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .keys()
-        .any(|&(ib_va, ..)| lo <= ib_va && ib_va < hi);
+        .any(|&(ib_va, ..)| gone(ib_va));
     if has_validated {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
-        vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+        vibs.retain(|&(ib_va, ..), _| !gone(ib_va));
     }
     if removed > 0 {
         mgr.as_map_version.fetch_add(1, Ordering::Release);
@@ -5317,7 +5428,7 @@ mod tests {
         let key = (64, 3, 3, false);
         let generation = cache.generation;
         assert!(cache.insert(key, 1, allocation, 1, generation).is_empty());
-        assert_eq!(cache.forget(64, 128), [1]);
+        assert_eq!(cache.forget(|va| (64..128).contains(&va)), [1]);
         assert_eq!(cache.bytes, 0);
         assert_eq!(cache.insert(key, 2, allocation, 2, generation), [2]);
         assert_eq!(cache.insert(key, 3, 3 * allocation, 2, cache.generation), [3]);

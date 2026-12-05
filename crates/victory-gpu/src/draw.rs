@@ -1656,6 +1656,20 @@ fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate
     if ms == 0 || host.handed.lock().unwrap_or_else(|e| e.into_inner()).len() == 0 {
         return;
     }
+    // Keep at most one thin translating thread in texture handback at a time:
+    // without this guard, multiple thin workers enter concurrently before
+    // SPENT_US updates and burn 20+ ms of thin-list budget during cruise.
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::Acquire) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
+    let _busy = Guard;
     static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     static SPENT_US: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();

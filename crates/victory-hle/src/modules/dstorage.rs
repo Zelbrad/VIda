@@ -2257,6 +2257,8 @@ fn into_destination(
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
+        // Placed textures at other views of these pages (Darner 0839189).
+        victory_gpu::stream_aliases_written(request.destination as usize, len);
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;

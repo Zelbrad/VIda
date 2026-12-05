@@ -1791,6 +1791,12 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    // What is unmapped leaves the ray tracing's tables once, at the end (Darner 7a9d3fd).
+    victory_gpu::title_memory_freed_gathered(|| map_aliases_gathered(ranges))
+}
+
+/// [`map_aliases`], within `victory_gpu::title_memory_freed_gathered`.
+fn map_aliases_gathered(ranges: &[(u64, u64, u64)]) -> bool {
     if legacy::on() {
         return legacy::map_aliases(ranges);
     }
@@ -2443,6 +2449,12 @@ pub(crate) fn held_while_idle() {
 /// thread gets to it. Ranges mapped from one another, or not on whole pages,
 /// are mapped in the call, after what was asked before.
 pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> bool {
+    // What is unmapped leaves the ray tracing's tables once, at the end (Darner 7a9d3fd).
+    victory_gpu::title_memory_freed_gathered(|| map_aliases_later_gathered(ranges))
+}
+
+/// [`map_aliases_later`], within `victory_gpu::title_memory_freed_gathered`.
+fn map_aliases_later_gathered(ranges: &[(u64, u64, u64)]) -> bool {
     let _doing = crate::title_pump::doing(crate::title_pump::Doing::CopyMappings);
     if legacy::on() {
         return legacy::map_aliases_later(ranges);

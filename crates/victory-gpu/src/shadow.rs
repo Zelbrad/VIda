@@ -681,6 +681,31 @@ fn window_mapped_most() -> u64 {
     capped_mapped_most(asked_mb, crate::host::dedicated_vram_mb(), victory_shader::emit::nvidia_mode())
 }
 
+/// Up to what share of the card's budget, in percent, windows are made in
+/// card memory the CPU maps ([`window_mapped_for`]): [`mapped_share_for`] the
+/// residency policy's line (`crate::vram::target_percent`).
+///
+/// It was a fixed 90 %, above the policy's line (85 % by default), so the
+/// windows' bytes made the policy let go of textures the title was drawing
+/// with. At 2560x1440, walking and turning, with `VICTORY_WINDOWS_BAR_MB=3072`
+/// the windows held about 2.9 GB and 117 to 176 textures shaders pick by index
+/// were found let go at each look (five-second looks of the queue of such
+/// textures, three ten-minute runs); with the share under the line the same
+/// windows left 38 to 47 a look, about as many as with no windows at all
+/// (30 to 41), at full speed (29.9-30.0 fps mean at a 30 fps cap, where no
+/// windows gave 29.2-29.7). The launcher's "Extra GPU optimizations" ask for
+/// 1,024 MB of them.
+fn window_mapped_share() -> u64 {
+    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| mapped_share_for(crate::vram::target_percent()))
+}
+
+/// The windows' share for the residency policy's line at `target` percent:
+/// five points under it, at most the 90 it was.
+fn mapped_share_for(target: u64) -> u64 {
+    target.saturating_sub(5).clamp(10, 90)
+}
+
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -905,7 +930,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 9
+        && used + size > budget / 100 * window_mapped_share()
     {
         return None;
     }
@@ -9144,5 +9169,18 @@ mod held_tests {
         assert_eq!(super::exact_spare_most(true), super::EXACT_SPARE_MOST_LIMITED);
         assert!(super::exact_spare_most(true) > 0);
         assert!(super::exact_spare_most(true) < super::exact_spare_most(false));
+    }
+}
+#[cfg(test)]
+mod mapped_share_tests {
+    use super::mapped_share_for;
+
+    #[test]
+    fn the_windows_stop_under_the_texture_line() {
+        assert_eq!(mapped_share_for(85), 80);
+        assert_eq!(mapped_share_for(70), 65);
+        // Never above the 90 it was, never under 10.
+        assert_eq!(mapped_share_for(97), 90);
+        assert_eq!(mapped_share_for(12), 10);
     }
 }
