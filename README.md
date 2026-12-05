@@ -13,8 +13,6 @@
 
 ## VIda RT 2.0
 
-https://github.com/user-attachments/assets/2d82df80-8a9a-4d67-baeb-c4782b667dcd
-
 VIda RT is VIda with the game's own ray-traced light, shadows and reflections, running on
 the graphics card's RT hardware (DirectX Raytracing 1.1). New in 2.0: smoother in the city,
 PC keyboard and mouse (the mouse turns the camera; keys in `bindings.ini`), W and S drive,
