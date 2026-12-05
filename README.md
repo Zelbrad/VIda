@@ -56,62 +56,10 @@ automatically when an NVIDIA GPU is detected.
 
 ## Status
 
-*As of 2026-12-02.*
-
-### AMD (Primary target)
-
-Measured on Ryzen 9 9950X3D, 64 GB RAM, Radeon RX 9070 XT (16 GB), internal NVMe SSD,
-Series X profile (2560×1440 rendered, 3840×2160 output), default presets (`-Fast`,
-`-Stream`, `-SoftPages`, `-GpuOpt`, `-PcQuality`):
-
-| | |
-|---|---|
-| Unlocked frame rate (`VICTORY_FRAME_INTERVAL_MS=0`) | **~47 fps average** (median **47.2 fps**, **33–66 fps** across multi-spot idle + cruise benchmarks; up to **68 fps** in lighter scenes) |
-| Locked frame rate (default 30 fps cap) | **Steady 30 fps** across gameplay and driving |
-| Frame time | Submit-thread prep averages **~8.6 ms** (down from 25–35 ms); GPU is now the main limit when uncapped |
-| Streaming | No freezes; textures and models keep up at normal speeds and catch up quickly at high speed |
-| Graphics memory | ~80–90% of the budget Windows gives, with headroom kept on purpose |
-| Ray tracing (`-RayTracing`) | Works, ~15 fps; being optimised |
-| Upscaling & Frame Gen | AMD FSR 4 or FSR 3.1 upscaling and frame generation with the HUD kept out of interpolation |
-| Shaders | Every shader the title uses translates natively (Wave64) |
-| Audio | Music, effects, TV and phone-call speakers, reverb |
-
-### NVIDIA (Work in Progress)
-
-> **Warning:** NVIDIA GPU support is **work in progress** and may have visual bugs,
-> instability, or lower performance than AMD. All NVIDIA-specific workarounds are
-> automatically enabled when an NVIDIA GPU is detected (`VICTORY_NVIDIA=1`) and remain
-> completely off on AMD GPUs.
-
-Measured on NVIDIA GeForce RTX 4070 SUPER (12 GB VRAM), Series X profile, diag build:
-
-| | |
-|---|---|
-| Frame rate | **~20 fps** across gameplay right now (full GPU-timed benchmark pass pending) |
-| Shader compatibility | Wave32 lowering with deadlock-safe 64-lane compute widening (`SafeSingleWave`), Wave32 water volumetric tile rewrite, D3D12-compliant mesh splitting, and an isolated NVIDIA shader cache key (`VICTORY_NVIDIA=4`) |
-| Graphics memory | ~82–84% of Windows' VRAM budget on 12 GB cards (~7.8 / 9.5 GB) via 1536 MiB card buffer cap, ReBAR-backed windows (`VICTORY_CARD_WINDOWS_MB=0`), and zero pre-allocated empty texture blocks (`VICTORY_RIPE_BLOCKS=0`) |
-| Descriptor & readback stability | 256-byte direct CBVs (`VICTORY_TITLE_CBV_ALIGN=all`, 96 ring pages) on 1M-capped descriptor heaps, dedicated dynamic-slot release worker, in-order direct-queue readbacks (`VICTORY_RELAY_COPY=0`), and GPU-read-only / write-combined / non-coherent write-back skipping (`VICTORY_WC_NO_BACK=1`, `VICTORY_NONCOHERENT_NO_BACK=1`) |
-| Upscaling & Frame Gen | Bundled **NVIDIA Streamline 2.14.1** for **DLSS Super Resolution**, **DLSS Frame Generation** (2x on RTX 40+, 3x/4x Multi Frame Gen on RTX 50+) + **NVIDIA Reflex**, plus FSR 3.1 fallback |
-
-**Working well:** streaming without freezes, TV and phone audio, car lamps, lit
-interiors and outdoor lighting without ray tracing (a stand-in for the title's
-traced indirect light), water/shoreline rendering on Wave32, the intro movie (or
-skipping just the startup intro with `-SkipIntro`).
-
-**Known issues:**
-
-- **NVIDIA is work in progress:** frame rate is ~20 fps on RTX 4070 SUPER and
-  NVIDIA-specific rendering/stability edge cases are still being resolved.
-- Ray tracing costs about half the frame rate.
-- A surface can still turn gray for a moment while its texture is swapped.
-- Some cars and trucks lose their painted body at certain angles and look black.
-- Frame generation can leave faint ghosts of moving things at low frame rates.
-- Interiors lit mainly by visible lamps can look slightly dimmer than intended
-  (raise the lighting stand-in with `F7` or in the menu).
-- Shaders must be pre-translated and used pipelines warmed before playing (the launcher
-  enforces this automatically).
-- Mouths don't move with speech in cutscenes and conversations (blinks, brows and
-  bodies do); being investigated.
+VIda's own measurements, from the author's PC (Intel Core i5-13500, AMD Radeon RX 9070
+16 GB, 32 GB RAM), are in **[README-VIda-RT.md](../../blob/rt/README-VIda-RT.md)**
+under "How it runs". Upstream ReVIctory's figures, measured on other hardware, are on
+[its own page](https://github.com/ReTerryDavis/ReVIctory).
 
 ## Requirements
 
