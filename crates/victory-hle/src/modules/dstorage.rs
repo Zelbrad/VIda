@@ -758,6 +758,107 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     );
 }
 
+/// Runtime DirectStorage read override (`VICTORY_RPF_PATCH=<manifest.txt>`;
+/// off when unset, zero overhead). Each non-comment line is tab-separated:
+/// `<file_suffix>\t<offset_hex>\t<dst_size_dec>\t<replacement_bin_path>`.
+/// When a file read matches `(suffix, offset, dst_size)`, the replacement file's
+/// raw uncompressed bytes are written straight to the destination without
+/// touching the archive on disk.
+mod rpf_patch {
+    use super::WALLS_FILES;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    pub(super) struct Entry {
+        suffix_lower: String,
+        offset: u64,
+        dst_size: usize,
+        path: PathBuf,
+    }
+
+    pub(super) fn parse_line(line: &str) -> Option<Entry> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let mut parts = trimmed.split('\t');
+        let suffix = parts.next()?.trim().to_ascii_lowercase();
+        let off_str = parts.next()?.trim();
+        let off_hex = off_str.strip_prefix("0x").or_else(|| off_str.strip_prefix("0X")).unwrap_or(off_str);
+        let offset = u64::from_str_radix(off_hex, 16).ok()?;
+        let dst_size: usize = parts.next()?.trim().parse().ok()?;
+        let path = PathBuf::from(parts.next()?.trim());
+        Some(Entry { suffix_lower: suffix, offset, dst_size, path })
+    }
+
+    fn table() -> Option<&'static Vec<Entry>> {
+        static TABLE: OnceLock<Option<Vec<Entry>>> = OnceLock::new();
+        TABLE
+            .get_or_init(|| {
+                let manifest = std::env::var_os("VICTORY_RPF_PATCH")?;
+                let text = match std::fs::read_to_string(&manifest) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::warn!(path = ?manifest, error = %e, "VICTORY_RPF_PATCH: failed to read manifest");
+                        return None;
+                    }
+                };
+                let entries: Vec<Entry> = text.lines().filter_map(parse_line).collect();
+                tracing::info!(
+                    path = ?manifest,
+                    entries = entries.len(),
+                    "VICTORY_RPF_PATCH: runtime archive override enabled"
+                );
+                if entries.is_empty() { None } else { Some(entries) }
+            })
+            .as_ref()
+    }
+
+    pub(super) fn lookup(source: *const std::ffi::c_void, offset: u64, dst_size: usize) -> Option<Vec<u8>> {
+        let entries = table()?;
+        // Fast pre-check by (offset, dst_size) before locking WALLS_FILES.
+        if !entries.iter().any(|e| e.offset == offset && e.dst_size == dst_size) {
+            return None;
+        }
+        let path_lower = {
+            let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            files
+                .iter()
+                .rev()
+                .find(|(ptr, _)| *ptr == source as usize)
+                .map(|(_, p)| p.to_ascii_lowercase())?
+        };
+        let entry = entries
+            .iter()
+            .find(|e| e.offset == offset && e.dst_size == dst_size && path_lower.ends_with(&e.suffix_lower))?;
+        match std::fs::read(&entry.path) {
+            Ok(bytes) if bytes.len() == dst_size => {
+                tracing::info!(
+                    archive = %path_lower,
+                    offset = format_args!("{offset:#x}"),
+                    bytes = dst_size,
+                    patch = %entry.path.display(),
+                    "VICTORY_RPF_PATCH: applied runtime override"
+                );
+                Some(bytes)
+            }
+            Ok(bytes) => {
+                tracing::warn!(
+                    patch = %entry.path.display(),
+                    got = bytes.len(),
+                    expected = dst_size,
+                    "VICTORY_RPF_PATCH: size mismatch, skipping"
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(patch = %entry.path.display(), error = %e, "VICTORY_RPF_PATCH: read failed");
+                None
+            }
+        }
+    }
+}
+
 /// The streaming log (`VICTORY_DSTORAGE_LOG=<file>`): a line for every
 /// request (`R`: queue, number, file, offset, source bytes, destination
 /// bytes, options, when enqueued, submitted, started, done, result), every
@@ -1832,6 +1933,20 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    if options & MEMORY_SOURCE == 0 {
+        let patch_size = if options & (ZLIB | BCPACK) == 0 {
+            request.source_size as usize
+        } else {
+            size
+        };
+        if let Some(patch) = rpf_patch::lookup(request.source, request.offset, patch_size) {
+            return into_destination(request, patch_size, |out| {
+                out.copy_from_slice(&patch);
+                Ok(patch.len())
+            })
+            .map_err(|hr| fail(hr, "rpf_patch"));
+        }
+    }
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
