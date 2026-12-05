@@ -43,22 +43,23 @@ LookRight = L
 
 RT = Mouse1
 LT = Mouse2
-# A: sprint, confirm
-A = Shift, Enter
+# GTA VI's pad: A jumps, the left stick's click sprints, the right stick's
+# click crouches.
+# A: jump / climb, confirm
+A = Space, Enter
 # B: reload / melee, back
 B = R, Backspace
-# X: jump / climb
-X = Space
+X = X
 # Y: get in / out of a vehicle
 Y = F
 # LB: weapon wheel
 LB = Tab
 # RB: cover
 RB = Q
-# L3: crouch
-LS = Ctrl
-# R3: look behind
-RS = C, Mouse3, H
+# L3: sprint
+LS = Shift
+# R3: crouch
+RS = Ctrl, C, Mouse3, H
 Menu = Esc, P
 # View: camera
 View = V
@@ -309,6 +310,9 @@ mod tests {
         assert!(bad.is_empty(), "{bad:?}");
         assert_eq!(b.sensitivity, Some(1.0));
         assert!(b.buttons.contains(&(b'C', RIGHT_STICK)));
+        assert!(b.buttons.contains(&(0x20, A)));
+        assert!(b.buttons.contains(&(0x11, RIGHT_STICK)));
+        assert!(b.buttons.contains(&(0x10, LEFT_STICK)));
         assert!(b.buttons.contains(&(b'E', RIGHT)));
         assert_eq!(b.driving, vec![(0x20, RIGHT_SHOULDER), (b'E', LEFT_STICK)]);
         assert_eq!(b.axes[5], vec![b'W']);
@@ -320,15 +324,15 @@ mod tests {
         let (b, _) = parse(DEFAULT);
         let held = |keys: &'static [u8]| move |vk: u8| keys.iter().any(|&k| same_key(vk, k));
         let foot = b.pad(held(&[0x20, b'E', b'W']), false);
-        assert_eq!(foot.buttons, X | RIGHT);
+        assert_eq!(foot.buttons, A | RIGHT);
         assert_eq!((foot.left_y, foot.right_trigger), (1.0, 0.0));
         let car = b.pad(held(&[0x20, b'E', b'W']), true);
         assert_eq!(car.buttons, RIGHT_SHOULDER | LEFT_STICK);
         assert_eq!((car.left_y, car.right_trigger, car.left_trigger), (0.0, 1.0, 0.0));
         let brake = b.pad(held(&[b'S']), true);
         assert_eq!((brake.left_y, brake.left_trigger), (0.0, 1.0));
-        // Left Ctrl is still the horn (L3) in the car; Shift still A.
-        assert_eq!(b.pad(held(&[0xA2, 0xA0]), true).buttons, LEFT_STICK | A);
+        // In the car Left Ctrl stays R3, Left Shift L3 (the horn).
+        assert_eq!(b.pad(held(&[0xA2, 0xA0]), true).buttons, RIGHT_STICK | LEFT_STICK);
     }
 
     #[test]

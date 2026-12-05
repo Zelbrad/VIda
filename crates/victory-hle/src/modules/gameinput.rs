@@ -127,8 +127,14 @@ static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// cursor should be hidden inside the client area.
 #[cfg(windows)]
 pub(crate) fn cursor_locked() -> bool {
-    CURSOR_LOCKED.load(Ordering::Relaxed)
+    CURSOR_LOCKED.load(Ordering::Relaxed) || CURSOR_HIDE.load(Ordering::Relaxed)
 }
+
+/// The title's menus take no mouse, so with the PC keys the cursor stays
+/// hidden in the game window on them too (not with the overlay's menu up, nor
+/// with the capture turned off by F2 / ~).
+#[cfg(windows)]
+static CURSOR_HIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the overlay's menu has the keyboard and the mouse
 /// (`victory_gpu::overlay`): the title then reads nothing held.
@@ -1534,6 +1540,16 @@ mod host {
         }
     }
 
+    /// Prompts the window's UI thread to run WM_SETCURSOR right away, so the
+    /// cursor hides or comes back at once, even before the mouse moves.
+    fn ask_cursor(hwnd: HWND) {
+        let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+        // SAFETY: asynchronous post to our own process's foreground window.
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
@@ -1557,18 +1573,16 @@ mod host {
             self.mouse_locked = locked;
             CURSOR_LOCKED.store(locked, Ordering::Release);
             if let Some(hwnd) = hwnd {
-                // Prompt the window's UI thread to run WM_SETCURSOR right away
-                // so the cursor hides/reappears the instant `~`/`F2`/`Esc`/`P`
-                // is pressed, even before moving the mouse.
-                let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
-                // SAFETY: asynchronous post to our own process's foreground window.
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
-                }
+                ask_cursor(hwnd);
             }
         }
 
         fn disarm_mouse(&mut self, hwnd: Option<HWND>, reason: &'static str) {
+            if CURSOR_HIDE.swap(false, Ordering::Relaxed)
+                && let Some(hwnd) = hwnd
+            {
+                ask_cursor(hwnd);
+            }
             if self.mouse_locked {
                 self.set_mouse_locked(false, hwnd);
                 tracing::info!(reason, "mouse look unlocked");
@@ -1676,6 +1690,10 @@ mod host {
                 if toggled {
                     self.capture_off = !self.capture_off;
                     tracing::info!(capture = !self.capture_off, "mouse capture toggled (F2 / ~)");
+                }
+                let hide = !self.capture_off && !overlay_captured();
+                if CURSOR_HIDE.swap(hide, Ordering::Relaxed) != hide {
+                    ask_cursor(hwnd);
                 }
                 let want = !self.capture_off && !game.menu && !overlay_captured();
                 if want != self.mouse_locked {
@@ -2341,14 +2359,15 @@ mod tests {
     fn gta_kbm_maps_pc_style_keys_and_smooths_mouse_look() {
         let keys = vec![
             key(b'W'),
-            key(0xA0), // Left Shift -> A (Sprint)
-            key(0x20), // Space -> X (Jump)
+            key(0xA0), // Left Shift -> L3 (Sprint)
+            key(0x20), // Space -> A (Jump)
+            key(b'X'), // X -> X
             key(b'R'), // R -> B (Reload)
             key(b'F'), // F -> Y (Enter/Exit vehicle)
             key(0x09), // Tab -> LB (Weapon wheel)
             key(b'Q'), // Q -> RB (Cover)
-            key(0xA2), // Left Ctrl -> L3 (Crouch)
-            key(b'C'), // C -> R3 (Look behind), not RT
+            key(0xA2), // Left Ctrl -> R3 (Crouch)
+            key(b'C'), // C -> R3 (Crouch), not RT
             key(b'E'), // E -> D-pad Right (Interact)
             key(b'Z'), // Z -> D-pad Down (Minimap), not LT
             key(b'V'), // V -> View (Camera)
